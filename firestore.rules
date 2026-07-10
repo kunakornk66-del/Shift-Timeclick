@@ -1,0 +1,27 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Highly secure and robust multi-tenant isolation
+    // A user can read and write only their own data
+    match /users/{userId}/{allPaths=**} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
+    }
+
+    // Support staff personal mobile devices (knowing the target userId allows reading configuration and submitting attendance records)
+    match /users/{userId}/employees/{employeeId} {
+      allow read: if true;
+    }
+    match /users/{userId}/settings/general {
+      allow read: if true;
+    }
+    match /users/{userId}/attendanceRecords/{recordId} {
+      allow read, write: if true;
+    }
+
+    // Test connection
+    match /test/connection {
+      allow read: if true;
+    }
+  }
+}

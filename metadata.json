@@ -1,0 +1,6 @@
+{
+  "name": "Shop Time Attendance",
+  "description": "ระบบบันทึกเวลาเข้า-ออกงานของพนักงาน พร้อมคำนวณเงินเดือน ส่วนต่าง ขาดงาน โอที และแจ้งเตือนผ่าน LINE Notify",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,3586 @@
+import React, { useState, useEffect } from "react";
+import { 
+  Clock, 
+  Users, 
+  FileSpreadsheet, 
+  Settings, 
+  Plus, 
+  Trash2, 
+  Edit, 
+  Check, 
+  X, 
+  Lock, 
+  AlertCircle, 
+  Calendar, 
+  DollarSign, 
+  ChevronRight, 
+  ChevronLeft, 
+  Save, 
+  CheckCircle2, 
+  ArrowRightLeft,
+  BellRing,
+  HelpCircle,
+  Eye,
+  EyeOff,
+  KeyRound,
+  MapPin,
+  Navigation,
+  Menu,
+  RotateCw
+} from "lucide-react";
+import { Employee, AttendanceRecord, GeneralSettings, SalaryType } from "./types";
+import { DEFAULT_SETTINGS, MOCK_EMPLOYEES, generateMockAttendance } from "./data";
+import { calculateAttendanceMinutes, calculateEmployeeMonthlyPayroll, exportToCSV, calculateDistanceMeters, calculateTenure } from "./utils";
+import { useFirebaseData } from "./useFirebase";
+import { db, auth } from "./firebase";
+import { collection, doc, onSnapshot, setDoc } from "firebase/firestore";
+
+export default function App() {
+  // --- 1. Core State & Data Persistence ---
+  const { 
+    isReady: firebaseIsReady, 
+    settings: firebaseSettings, 
+    setSettings, 
+    employees: firebaseEmployees, 
+    setEmployees, 
+    attendance: firebaseAttendance, 
+    setAttendance: firebaseSetAttendance, 
+    user, 
+    authResolved, 
+    signInWithGoogle, 
+    clearAllUserData 
+  } = useFirebaseData();
+
+  // --- Employee Mobile Mode States ---
+  const [employeeMode, setEmployeeMode] = useState<boolean>(() => {
+    return localStorage.getItem("shiftmaster_employee_mode") === "true";
+  });
+  const [staffShopId, setStaffShopId] = useState<string>(() => {
+    return localStorage.getItem("shiftmaster_staff_shop_id") || "";
+  });
+  const [staffShopInput, setStaffShopInput] = useState<string>("");
+  const [staffShopLoading, setStaffShopLoading] = useState<boolean>(false);
+  const [staffShopError, setStaffShopError] = useState<string | null>(null);
+  
+  const [staffEmployees, setStaffEmployees] = useState<Employee[]>([]);
+  const [staffSettings, setStaffSettings] = useState<GeneralSettings>(DEFAULT_SETTINGS);
+  const [staffAttendance, setStaffAttendance] = useState<AttendanceRecord[]>([]);
+  const [staffReady, setStaffReady] = useState<boolean>(false);
+
+  const [loginRole, setLoginRole] = useState<"select" | "owner" | "employee">("select");
+
+  // Sync / Listen to Firestore data when in Employee Mobile Mode (knowing the shop UID)
+  useEffect(() => {
+    if (!staffShopId) {
+      setStaffEmployees([]);
+      setStaffSettings(DEFAULT_SETTINGS);
+      setStaffAttendance([]);
+      setStaffReady(false);
+      return;
+    }
+
+    setStaffShopLoading(true);
+    setStaffShopError(null);
+
+    // 1. Listen to settings
+    const settingsRef = doc(db, "users", staffShopId, "settings", "general");
+    const unsubSettings = onSnapshot(settingsRef, (snap) => {
+      if (snap.exists()) {
+        setStaffSettings(snap.data() as GeneralSettings);
+        setStaffShopError(null);
+        setStaffReady(true);
+      } else {
+        setStaffShopError("ไม่พบรหัสร้านค้านี้ในระบบ กรุณาตรวจสอบอีกครั้ง");
+        setStaffReady(false);
+      }
+      setStaffShopLoading(false);
+    }, (err) => {
+      console.error(err);
+      setStaffShopError("รหัสร้านค้าไม่ถูกต้อง หรือคุณไม่มีสิทธิ์เข้าถึงข้อมูลในขณะนี้");
+      setStaffReady(false);
+      setStaffShopLoading(false);
+    });
+
+    // 2. Listen to employees
+    const empsRef = collection(db, "users", staffShopId, "employees");
+    const unsubEmps = onSnapshot(empsRef, (snap) => {
+      const emps: Employee[] = [];
+      snap.forEach(d => emps.push(d.data() as Employee));
+      setStaffEmployees(emps);
+    }, (err) => {
+      console.error(err);
+    });
+
+    // 3. Listen to attendance records
+    const attRef = collection(db, "users", staffShopId, "attendanceRecords");
+    const unsubAtt = onSnapshot(attRef, (snap) => {
+      const recs: AttendanceRecord[] = [];
+      snap.forEach(d => recs.push(d.data() as AttendanceRecord));
+      setStaffAttendance(recs);
+    }, (err) => {
+      console.error(err);
+    });
+
+    return () => {
+      unsubSettings();
+      unsubEmps();
+      unsubAtt();
+    };
+  }, [staffShopId]);
+
+  // Dynamic Proxies to automatically swap database source depending on mode
+  const isReady = employeeMode ? staffReady : firebaseIsReady;
+  const settings = employeeMode ? staffSettings : firebaseSettings;
+  const employees = employeeMode ? staffEmployees : firebaseEmployees;
+  const attendance = employeeMode ? staffAttendance : firebaseAttendance;
+
+  const setAttendance = (action: React.SetStateAction<AttendanceRecord[]>) => {
+    if (employeeMode && staffShopId) {
+      setStaffAttendance((prev) => {
+        const next = typeof action === "function" ? action(prev) : action;
+        
+        // Write added/modified records to Firestore directly
+        const addedOrModified = next.filter((n) => {
+          const p = prev.find((x) => x.id === n.id);
+          return !p || JSON.stringify(p) !== JSON.stringify(n);
+        });
+
+        addedOrModified.forEach((rec) => {
+          const recRef = doc(db, "users", staffShopId, "attendanceRecords", String(rec.id));
+          setDoc(recRef, rec).catch((err) => console.error("Error saving attendance record:", err));
+        });
+
+        return next;
+      });
+    } else {
+      firebaseSetAttendance(action);
+    }
+  };
+
+
+  // --- 2. Active Interface controls ---
+  const [activeTab, setActiveTab] = useState<"stamp" | "employees" | "reports" | "settings">("stamp");
+  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(false);
+
+  // --- Admin Security Mode state ---
+  const [isAdminMode, setIsAdminMode] = useState<boolean>(false);
+  const [showAdminUnlockModal, setShowAdminUnlockModal] = useState<boolean>(false);
+  const [adminUnlockInput, setAdminUnlockInput] = useState<string>("");
+  const [adminUnlockError, setAdminUnlockError] = useState<string | null>(null);
+  const [pendingTab, setPendingTab] = useState<"stamp" | "employees" | "reports" | "settings" | null>(null);
+  
+  // Custom states for clearing data to avoid window.confirm blocking in iframe
+  const [showClearDataModal, setShowClearDataModal] = useState<boolean>(false);
+  const [showClearSuccessModal, setShowClearSuccessModal] = useState<boolean>(false);
+  const [copiedShopId, setCopiedShopId] = useState<boolean>(false);
+
+  const handleTabClick = (tab: "stamp" | "employees" | "reports" | "settings") => {
+    setIsSidebarOpen(false);
+    if (tab === "stamp") {
+      setActiveTab("stamp");
+      setPinInput("");
+      setSelectedEmpId("");
+    } else {
+      if (isAdminMode) {
+        setActiveTab(tab);
+      } else {
+        setPendingTab(tab);
+        setAdminUnlockInput("");
+        setAdminUnlockError(null);
+        setShowAdminUnlockModal(true);
+      }
+    }
+  };
+
+  const handleVerifyAdminUnlock = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const correctPin = settings.adminPin || "9999";
+    if (adminUnlockInput === correctPin) {
+      setIsAdminMode(true);
+      setShowAdminUnlockModal(false);
+      if (pendingTab) {
+        setActiveTab(pendingTab);
+        setPendingTab(null);
+      }
+      setAdminUnlockInput("");
+      setAdminUnlockError(null);
+    } else {
+      setAdminUnlockError("รหัสผ่านผู้ดูแลระบบไม่ถูกต้อง กรุณาลองใหม่อีกครั้ง");
+    }
+  };
+  
+  // Real Wall Time Clock
+  const [wallTime, setWallTime] = useState(new Date());
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setWallTime(new Date());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const getRealLocalDateString = (d: Date) => {
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  };
+
+  const getRealLocalTimeString = (d: Date) => {
+    const hours = String(d.getHours()).padStart(2, '0');
+    const minutes = String(d.getMinutes()).padStart(2, '0');
+    return `${hours}:${minutes}`;
+  };
+
+  const todayStr = getRealLocalDateString(wallTime);
+  const timeStr = getRealLocalTimeString(wallTime);
+
+  // Month-Year View Selector for Payroll Dashboard
+  const [reportYear, setReportYear] = useState(new Date().getFullYear());
+  const [reportMonth, setReportMonth] = useState(new Date().getMonth() + 1);
+
+  // Stamping view state
+  const [selectedEmpId, setSelectedEmpId] = useState<string>("");
+  const [pinInput, setPinInput] = useState<string>("");
+  const [showPinError, setShowPinError] = useState(false);
+  const [stampSuccessMessage, setStampSuccessMessage] = useState<{
+    employeeName: string;
+    type: "in" | "out";
+    time: string;
+    status: AttendanceRecord["status"];
+    lateMin?: number;
+    notes?: string;
+  } | null>(null);
+
+  // Employee Edit / Add Modals
+  const [showAddEmpModal, setShowAddEmpModal] = useState(false);
+  const [showEditEmpModal, setShowEditEmpModal] = useState<Employee | null>(null);
+  
+  // Employee form state
+  const [empFormName, setEmpFormName] = useState("");
+  const [empFormRole, setEmpFormRole] = useState("");
+  const [empFormPin, setEmpFormPin] = useState("");
+  const [empFormSalaryType, setEmpFormSalaryType] = useState<SalaryType>("monthly");
+  const [empFormBaseSalary, setEmpFormBaseSalary] = useState(15000);
+  const [empFormOtRate, setEmpFormOtRate] = useState(80);
+  const [empFormLateDeduction, setEmpFormLateDeduction] = useState(2);
+  const [empFormAbsentDeduction, setEmpFormAbsentDeduction] = useState(500);
+  const [empFormWorkDays, setEmpFormWorkDays] = useState<number[]>([1, 2, 3, 4, 5]); // Mon-Fri standard default
+  const [empFormStartDate, setEmpFormStartDate] = useState("");
+
+  // Manual Log Corrector Modal (Manager can edit logs of any specific person)
+  const [showLogEditorEmpId, setShowLogEditorEmpId] = useState<string | null>(null);
+  const [empModalTab, setEmpModalTab] = useState<"dashboard" | "calendar">("dashboard");
+  const [manualRecordEdit, setManualRecordEdit] = useState<AttendanceRecord | null>(null);
+
+  // Security pincode visual lock/unlock for logs
+  const [showPinForEmployeeList, setShowPinForEmployeeList] = useState<{ [key: string]: boolean }>({});
+
+  // Employee PIN change modal states
+  const [showChangePinModal, setShowChangePinModal] = useState<boolean>(false);
+  const [changePinEmpId, setChangePinEmpId] = useState<string>("");
+  const [newPinInput, setNewPinInput] = useState<string>("");
+  const [confirmNewPinInput, setConfirmNewPinInput] = useState<string>("");
+  const [changePinError, setChangePinError] = useState<string | null>(null);
+  const [changePinSuccess, setChangePinSuccess] = useState<string | null>(null);
+
+  // Expanded attendance history state per employee card
+  const [expandedHistoryEmpId, setExpandedHistoryEmpId] = useState<string | null>(null);
+
+  // Custom Employee deletion popup confirmation state
+  const [employeeToDelete, setEmployeeToDelete] = useState<{ id: string, name: string } | null>(null);
+
+  // Geolocation/GPS states
+  const [gpsChecking, setGpsChecking] = useState<boolean>(false);
+  const [gpsErrorModal, setGpsErrorModal] = useState<{
+    title: string;
+    message: string;
+    distance?: number;
+    requiredRadius?: number;
+  } | null>(null);
+  const [adminGpsLoading, setAdminGpsLoading] = useState<boolean>(false);
+
+
+
+  // Auto-refresh state for Dashboard
+  const [refreshCountdown, setRefreshCountdown] = useState<number>(30);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+
+  // Auto-refresh countdown for employee status dashboard
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setRefreshCountdown((prev) => {
+        if (prev <= 1) {
+          // Trigger a silent soft refresh
+          setIsRefreshing(true);
+          setWallTime(new Date());
+          setTimeout(() => {
+            setIsRefreshing(false);
+          }, 800);
+          return 30; // Reset countdown
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(interval);
+  }, []);
+
+  const handleManualRefresh = () => {
+    setIsRefreshing(true);
+    setRefreshCountdown(30);
+    // Force set wall time to ensure the clock is absolutely correct
+    setWallTime(new Date());
+    
+    // Simulate real-time re-sync feedback
+    setTimeout(() => {
+      setIsRefreshing(false);
+    }, 800); // 800ms spinner rotation
+  };
+
+  // Helper colors for avatars
+  const avatarColors = [
+    "bg-red-500", "bg-orange-500", "bg-amber-500", 
+    "bg-emerald-500", "bg-teal-500", "bg-blue-500", 
+    "bg-indigo-500", "bg-violet-500", "bg-purple-500", 
+    "bg-pink-500", "bg-rose-500"
+  ];
+
+  const getThaiWeekdayName = (dayNumber: number) => {
+    const names = ["วันอาทิตย์ (Sunday)", "วันจันทร์ (Monday)", "วันอังคาร (Tuesday)", "วันพุธ (Wednesday)", "วันพฤหัสบดี (Thursday)", "วันศุกร์ (Friday)", "วันเสาร์ (Saturday)"];
+    return names[dayNumber] || "";
+  };
+
+  const getThaiShortWeekday = (dayNumber: number) => {
+    const shortNames = ["อา.", "จ.", "อ.", "พ.", "พฤ.", "ศ.", "ส."];
+    return shortNames[dayNumber];
+  };
+
+  const formatThaiDate = (dateStr: string) => {
+    const parts = dateStr.split("-");
+    if (parts.length !== 3) return dateStr;
+    const year = parseInt(parts[0]) + 543; // Thai Buddhist calendar
+    const monthsThai = [
+      "มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",
+      "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม"
+    ];
+    const month = monthsThai[parseInt(parts[1]) - 1];
+    const day = parseInt(parts[2]);
+    
+    // Get the actual day of week name in Thai
+    const d = new Date(dateStr);
+    const dayOfWeek = isNaN(d.getTime()) ? 0 : d.getDay();
+    const daysThai = [
+      "วันอาทิตย์", "วันจันทร์", "วันอังคาร", "วันพุธ", "วันพฤหัสบดี", "วันศุกร์", "วันเสาร์"
+    ];
+    const dayName = daysThai[dayOfWeek];
+    
+    return `${dayName} วันที่ ${day} ${month} พ.ศ. ${year}`;
+  };
+
+  // --- 4. Stamping Actions ---
+  const handlePinKeyPress = (val: string) => {
+    setShowPinError(false);
+    if (val === "C") {
+      setPinInput("");
+    } else if (val === "⌫") {
+      setPinInput(prev => prev.slice(0, -1));
+    } else if (pinInput.length < 4) {
+      setPinInput(prev => prev + val);
+    }
+  };
+
+  const handleViewEmployeeHistory = () => {
+    const employee = employees.find(e => e.id === selectedEmpId);
+    if (!employee) return;
+
+    if (pinInput !== employee.pin) {
+      setShowPinError(true);
+      setPinInput("");
+      return;
+    }
+
+    setShowPinError(false);
+    setShowLogEditorEmpId(employee.id);
+  };
+
+  const handleOpenChangePinModal = () => {
+    const employee = employees.find(e => e.id === selectedEmpId);
+    if (!employee) return;
+
+    if (pinInput !== employee.pin) {
+      setShowPinError(true);
+      setPinInput("");
+      return;
+    }
+
+    setShowPinError(false);
+    setChangePinEmpId(employee.id);
+    setNewPinInput("");
+    setConfirmNewPinInput("");
+    setChangePinError(null);
+    setChangePinSuccess(null);
+    setShowChangePinModal(true);
+  };
+
+  const handleVerifyAndChangePin = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newPinInput.length !== 4) {
+      setChangePinError("รหัสผ่านใหม่ต้องเป็นตัวเลข 4 หลัก");
+      return;
+    }
+    if (newPinInput !== confirmNewPinInput) {
+      setChangePinError("รหัสผ่านใหม่และยืนยันรหัสผ่านไม่ตรงกัน");
+      return;
+    }
+
+    // Update PIN in employees state
+    const updated = employees.map(emp => {
+      if (emp.id === changePinEmpId) {
+        return {
+          ...emp,
+          pin: newPinInput
+        };
+      }
+      return emp;
+    });
+    setEmployees(updated);
+    setChangePinSuccess("เปลี่ยนรหัสผ่านเรียบร้อยแล้ว!");
+    setPinInput(""); // Clear main PIN input
+    setTimeout(() => {
+      setShowChangePinModal(false);
+      setChangePinEmpId("");
+    }, 1500);
+  };
+
+  const completeStampAction = (type: "in" | "out", employee: Employee) => {
+    const now = new Date();
+    const today = getRealLocalDateString(now);
+    const time = getRealLocalTimeString(now) + ":00";
+    const currentSimTime = getRealLocalTimeString(now);
+
+    // Look for existing attendance record for this person on today
+    const existingIndex = attendance.findIndex(a => a.employeeId === employee.id && a.date === today);
+
+    let updatedAttendance = [...attendance];
+
+    if (type === "in") {
+      // Clock In
+      const attMinutes = calculateAttendanceMinutes(time, null, settings, employee);
+      
+      const newRecord: AttendanceRecord = {
+        id: `rec-${employee.id}-${today}`,
+        employeeId: employee.id,
+        employeeName: employee.name.split(" ")[0],
+        date: today,
+        clockIn: time,
+        clockOut: null,
+        status: attMinutes.status,
+        workMinutes: 0,
+        otMinutes: 0,
+        lateMinutes: attMinutes.lateMinutes,
+        deductions: attMinutes.deductions,
+        expectedWorkHours: 8
+      };
+
+      if (existingIndex > -1) {
+        // Overwrite standard clock-in
+        updatedAttendance[existingIndex] = {
+          ...updatedAttendance[existingIndex],
+          clockIn: time,
+          status: attMinutes.status,
+          lateMinutes: attMinutes.lateMinutes,
+          deductions: attMinutes.deductions,
+        };
+      } else {
+        updatedAttendance.push(newRecord);
+      }
+
+      setStampSuccessMessage({
+        employeeName: employee.name,
+        type: "in",
+        time: currentSimTime,
+        status: attMinutes.status,
+        lateMin: attMinutes.lateMinutes
+      });
+
+    } else {
+      // Clock Out
+      let clockInFromRecord: string | null = null;
+      if (existingIndex > -1 && updatedAttendance[existingIndex].clockIn) {
+        clockInFromRecord = updatedAttendance[existingIndex].clockIn;
+      } else {
+        // fallback in case they forgot to clock in (auto-assumes standard start but warns)
+        clockInFromRecord = settings.workStartTime + ":00";
+      }
+
+      // Calculate complete stay
+      const attMinutes = calculateAttendanceMinutes(clockInFromRecord!, time, settings, employee);
+      
+      const updatedRecord: AttendanceRecord = {
+        id: existingIndex > -1 ? updatedAttendance[existingIndex].id : `rec-${employee.id}-${today}`,
+        employeeId: employee.id,
+        employeeName: employee.name.split(" ")[0],
+        date: today,
+        clockIn: clockInFromRecord,
+        clockOut: time,
+        status: existingIndex > -1 ? updatedAttendance[existingIndex].status : attMinutes.status,
+        workMinutes: attMinutes.workMinutes,
+        otMinutes: attMinutes.otMinutes,
+        lateMinutes: existingIndex > -1 ? updatedAttendance[existingIndex].lateMinutes : attMinutes.lateMinutes,
+        deductions: (existingIndex > -1 ? updatedAttendance[existingIndex].deductions : 0) + (attMinutes.otMinutes > 0 ? 0 : 0), // preserve lateness deduction
+        expectedWorkHours: 8
+      };
+
+      if (existingIndex > -1) {
+        updatedAttendance[existingIndex] = updatedRecord;
+      } else {
+        updatedAttendance.push(updatedRecord);
+      }
+
+      const hourPart = Math.floor(attMinutes.workMinutes / 60);
+      const minPart = attMinutes.workMinutes % 60;
+      const otHours = Math.floor(attMinutes.otMinutes / 60);
+      const otMins = attMinutes.otMinutes % 60;
+
+      setStampSuccessMessage({
+        employeeName: employee.name,
+        type: "out",
+        time: currentSimTime,
+        status: updatedRecord.status,
+        notes: `เวลางานสุทธิวันนี้: ${hourPart} ชม. ${minPart} นาที ${attMinutes.otMinutes > 0 ? `(โอที: ${otHours} ชม. ${otMins} น.)` : ""}`
+      });
+    }
+
+    setAttendance(updatedAttendance);
+    setPinInput("");
+    setSelectedEmpId("");
+
+    // Auto clear success message modal in 5 seconds
+    setTimeout(() => {
+      setStampSuccessMessage(null);
+    }, 6000);
+  };
+
+  const handleStampAction = (type: "in" | "out") => {
+    const employee = employees.find(e => e.id === selectedEmpId);
+    if (!employee) return;
+
+    if (pinInput !== employee.pin) {
+      setShowPinError(true);
+      setPinInput("");
+      return;
+    }
+
+    // Correct PIN! Check Geolocation restriction if enabled
+    if (settings.enableGPS) {
+      setGpsChecking(true);
+      
+      if (!navigator.geolocation) {
+        setGpsChecking(false);
+        setGpsErrorModal({
+          title: "เบราว์เซอร์หรืออุปกรณ์ของคุณไม่รองรับ GPS",
+          message: "ไม่พบการระบุพิกัดในระบบของคุณ โปรดติดต่อผู้ดูแลร้านเพื่อทำการตรวจสอบหรือขอปิดการจำกัดพิกัด"
+        });
+        return;
+      }
+
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          const userLat = position.coords.latitude;
+          const userLng = position.coords.longitude;
+          const targetLat = settings.gpsLat || 13.7563;
+          const targetLng = settings.gpsLng || 100.5018;
+          const allowedRadius = settings.gpsRadius || 50;
+
+          const distance = calculateDistanceMeters(userLat, userLng, targetLat, targetLng);
+
+          setGpsChecking(false);
+
+          if (distance > allowedRadius) {
+            setGpsErrorModal({
+              title: "คุณอยู่นอกพื้นที่ที่กำหนด!",
+              message: `ระบบร้านจำกัดให้ลงเวลาในระยะไม่เกิน ${allowedRadius} เมตรจากที่ทำงาน แต่คุณอยู่ห่างออกไปถึง ${distance} เมตร (กรุณาเดินทางเข้ามาใกล้ร้านมากขึ้น)`,
+              distance,
+              requiredRadius: allowedRadius
+            });
+            setPinInput("");
+            setSelectedEmpId("");
+          } else {
+            // Success! Proceed to stamp
+            completeStampAction(type, employee);
+          }
+        },
+        (error) => {
+          setGpsChecking(false);
+          let errMsg = "ไม่สามารถยืนยันตำแหน่งของคุณได้ในขณะนี้";
+          if (error.code === error.PERMISSION_DENIED) {
+            errMsg = "คุณไม่ได้อนุญาตให้เว็บเข้าถึงพิกัดของคุณ (GPS Access Denied) โปรดกดที่ไอคอนแม่กุญแจหน้ารายละเอียด URL ของเบราว์เซอร์ แล้วทำการ 'อนุญาต (Allow)' สิทธิ์ระบุตำแหน่ง จากนั้นลองใหม่อีกครั้ง";
+          } else if (error.code === error.POSITION_UNAVAILABLE) {
+            errMsg = "พิกัดระบุตำแหน่งเครื่องของคุณไม่มีความแม่นยำหรือสัญญาณขัดข้อง กรุณาลองใหม่อีกครั้ง";
+          } else if (error.code === error.TIMEOUT) {
+            errMsg = "การดึงตำแหน่งพิกัดหมดเวลา (Timeout) เนื่องจากสัญญาณ GPS อ่อน กรุณายืนนอกอาคารหรือในที่เปิดแล้วลองใหม่อีกครั้ง";
+          }
+          setGpsErrorModal({
+            title: "ไม่สามารถเชื่อมต่อสัญญาณ GPS",
+            message: errMsg
+          });
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+      );
+    } else {
+      // Proceed directly
+      completeStampAction(type, employee);
+    }
+  };
+
+  // --- 5. Employee Form CRUDS ---
+  const resetEmpForm = () => {
+    setEmpFormName("");
+    setEmpFormRole("");
+    setEmpFormPin("");
+    setEmpFormSalaryType("monthly");
+    setEmpFormBaseSalary(15000);
+    setEmpFormOtRate(80);
+    setEmpFormLateDeduction(2);
+    setEmpFormAbsentDeduction(500);
+    setEmpFormWorkDays([1, 2, 3, 4, 5]);
+    setEmpFormStartDate(getRealLocalDateString(new Date()));
+  };
+
+  const handleAddEmployee = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!empFormName || !empFormRole || empFormPin.length !== 4) return;
+
+    const color = avatarColors[Math.floor(Math.random() * avatarColors.length)];
+    const newEmp: Employee = {
+      id: `emp-${Date.now()}`,
+      name: empFormName,
+      role: empFormRole,
+      pin: empFormPin,
+      salaryType: empFormSalaryType,
+      baseSalary: Number(empFormBaseSalary),
+      otRatePerHour: Number(empFormOtRate),
+      lateDeductionPerMinute: Number(empFormLateDeduction),
+      absentDeductionPerDay: Number(empFormAbsentDeduction),
+      workDays: empFormWorkDays,
+      isActive: true,
+      avatarColor: color,
+      createdAt: new Date().toISOString(),
+      startDate: empFormStartDate || getRealLocalDateString(new Date())
+    };
+
+    setEmployees(prev => [...prev, newEmp]);
+    setShowAddEmpModal(false);
+    resetEmpForm();
+  };
+
+  const handleSaveEditEmployee = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!showEditEmpModal || !empFormName || !empFormRole || empFormPin.length !== 4) return;
+
+    const updated = employees.map(emp => {
+      if (emp.id === showEditEmpModal.id) {
+        return {
+          ...emp,
+          name: empFormName,
+          role: empFormRole,
+          pin: empFormPin,
+          salaryType: empFormSalaryType,
+          baseSalary: Number(empFormBaseSalary),
+          otRatePerHour: Number(empFormOtRate),
+          lateDeductionPerMinute: Number(empFormLateDeduction),
+          absentDeductionPerDay: Number(empFormAbsentDeduction),
+          workDays: empFormWorkDays,
+          startDate: empFormStartDate || emp.startDate || getRealLocalDateString(new Date(emp.createdAt))
+        };
+      }
+      return emp;
+    });
+
+    setEmployees(updated);
+    setShowEditEmpModal(null);
+    resetEmpForm();
+  };
+
+  const handleOpenEditModal = (emp: Employee) => {
+    setShowEditEmpModal(emp);
+    setEmpFormName(emp.name);
+    setEmpFormRole(emp.role);
+    setEmpFormPin(emp.pin);
+    setEmpFormSalaryType(emp.salaryType);
+    setEmpFormBaseSalary(emp.baseSalary);
+    setEmpFormOtRate(emp.otRatePerHour);
+    setEmpFormLateDeduction(emp.lateDeductionPerMinute);
+    setEmpFormAbsentDeduction(emp.absentDeductionPerDay);
+    setEmpFormWorkDays(emp.workDays);
+    setEmpFormStartDate(emp.startDate || getRealLocalDateString(new Date(emp.createdAt)));
+  };
+
+  const handleDeleteEmployee = (id: string, name: string) => {
+    setEmployeeToDelete({ id, name });
+  };
+
+  const handleConfirmDeleteEmployee = () => {
+    if (!employeeToDelete) return;
+    setEmployees(prev => prev.filter(emp => emp.id !== employeeToDelete.id));
+    setEmployeeToDelete(null);
+  };
+
+  const handleRestoreEmployee = (id: string) => {
+    setEmployees(prev => prev.map(emp => emp.id === id ? { ...emp, isActive: true } : emp));
+  };
+
+  const toggleDayInForm = (day: number) => {
+    if (empFormWorkDays.includes(day)) {
+      setEmpFormWorkDays(prev => prev.filter(d => d !== day));
+    } else {
+      setEmpFormWorkDays(prev => [...prev, day].sort());
+    }
+  };
+
+  // --- 6. Manual Attendance Editor & Calendar Management ---
+  const handleOpenLogEditor = (empId: string) => {
+    setShowLogEditorEmpId(empId);
+  };
+
+  const handleSelectDayToEdit = (dateStr: string, empId: string) => {
+    const existing = attendance.find(a => a.employeeId === empId && a.date === dateStr);
+    const emp = employees.find(e => e.id === empId);
+    if (!emp) return;
+
+    if (existing) {
+      setManualRecordEdit({ ...existing });
+    } else {
+      // Build a fresh blank attendance template to correct absences
+      setManualRecordEdit({
+        id: `rec-${empId}-${dateStr}`,
+        employeeId: empId,
+        employeeName: emp.name.split(" ")[0],
+        date: dateStr,
+        clockIn: null,
+        clockOut: null,
+        status: "absent",
+        workMinutes: 0,
+        otMinutes: 0,
+        lateMinutes: 0,
+        deductions: emp.absentDeductionPerDay,
+        expectedWorkHours: 8,
+        notes: ""
+      });
+    }
+  };
+
+  const handleSaveManualRecord = () => {
+    if (!manualRecordEdit) return;
+
+    const emp = employees.find(e => e.id === manualRecordEdit.employeeId);
+    if (!emp) return;
+
+    let finalRecord = { ...manualRecordEdit };
+
+    // Calculate details if clock in & clock out both are specified
+    if (finalRecord.clockIn && finalRecord.clockIn.trim().length >= 5) {
+      // re-calculate standard lateness and stay
+      const timeIn = finalRecord.clockIn.includes(":") && finalRecord.clockIn.split(":").length === 2 ? finalRecord.clockIn + ":00" : finalRecord.clockIn;
+      const timeOut = finalRecord.clockOut && finalRecord.clockOut.length >= 5 ? (finalRecord.clockOut.split(":").length === 2 ? finalRecord.clockOut + ":00" : finalRecord.clockOut) : null;
+      
+      const calcs = calculateAttendanceMinutes(timeIn, timeOut, settings, emp);
+      
+      finalRecord.clockIn = timeIn;
+      finalRecord.clockOut = timeOut;
+      finalRecord.workMinutes = calcs.workMinutes;
+      finalRecord.otMinutes = calcs.otMinutes;
+      finalRecord.lateMinutes = calcs.lateMinutes;
+      
+      // If manual notes are present, keep them. Maintain custom status choices
+      if (
+        finalRecord.status !== "absent" && 
+        finalRecord.status !== "rest_day" &&
+        finalRecord.status !== "sick_leave" &&
+        finalRecord.status !== "personal_leave" &&
+        finalRecord.status !== "vacation_leave"
+      ) {
+        finalRecord.status = calcs.status;
+        finalRecord.deductions = calcs.deductions;
+      }
+    } else {
+      // If both are empty, status must be absent, rest_day, or half_day/leaves
+      finalRecord.clockIn = null;
+      finalRecord.clockOut = null;
+      finalRecord.workMinutes = 0;
+      finalRecord.otMinutes = 0;
+      finalRecord.lateMinutes = 0;
+      if (finalRecord.status === "absent") {
+        finalRecord.deductions = emp.absentDeductionPerDay;
+      } else if (finalRecord.status === "sick_leave") {
+        finalRecord.deductions = settings.deductSickLeave ? emp.absentDeductionPerDay : 0;
+      } else if (finalRecord.status === "personal_leave") {
+        finalRecord.deductions = settings.deductPersonalLeave !== false ? emp.absentDeductionPerDay : 0;
+      } else if (finalRecord.status === "vacation_leave") {
+        finalRecord.deductions = settings.deductVacationLeave ? emp.absentDeductionPerDay : 0;
+      } else {
+        finalRecord.deductions = 0;
+      }
+    }
+
+    finalRecord.isManuallyEdited = true;
+
+    // Save
+    const existingIndex = attendance.findIndex(a => a.employeeId === finalRecord.employeeId && a.date === finalRecord.date);
+    let updated = [...attendance];
+    if (existingIndex > -1) {
+      updated[existingIndex] = finalRecord;
+    } else {
+      updated.push(finalRecord);
+    }
+
+    setAttendance(updated);
+    setManualRecordEdit(null);
+  };
+
+  // --- 7. Payroll Calculations ---
+  // Calculates live aggregates for active/selected month (reportYear + reportMonth)
+  const activeMonthPayroll = employees
+    .filter(emp => emp.isActive)
+    .map(emp => calculateEmployeeMonthlyPayroll(emp, attendance, reportYear, reportMonth, settings));
+
+  // Compute Overall Store Summaries
+  const summaryTotalSalaryBudget = activeMonthPayroll.reduce((sum, p) => sum + p.netSalary, 0);
+  const summaryTotalOtPay = activeMonthPayroll.reduce((sum, p) => sum + p.otEarnings, 0);
+  const summaryTotalFines = activeMonthPayroll.reduce((sum, p) => sum + p.totalDeductions, 0);
+  const summaryTotalOTHours = activeMonthPayroll.reduce((sum, p) => sum + p.otHours, 0);
+
+  // Download Report Excel CSV
+  const triggerExcelExport = () => {
+    exportToCSV(activeMonthPayroll, reportYear, reportMonth, settings.storeName || "Shop");
+  };
+
+  if (!authResolved) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-100 text-slate-600 font-sans">
+        <div className="flex flex-col items-center">
+          <Clock className="w-12 h-12 mb-4 text-indigo-500 animate-pulse" />
+          <p className="text-lg">กำลังตรวจสอบสิทธิ์เข้าใช้งาน...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user && !employeeMode) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-800 font-sans p-4">
+        <div className="bg-white p-8 rounded-3xl shadow-xl max-w-md w-full border border-slate-200/80 relative overflow-hidden">
+          <div className="absolute top-0 inset-x-0 h-1.5 bg-indigo-600"></div>
+
+          <div className="w-16 h-16 bg-indigo-50 text-indigo-600 rounded-2xl flex items-center justify-center mx-auto mb-6 transform rotate-12">
+            <Clock className="w-8 h-8 -rotate-12" />
+          </div>
+
+          <h2 className="text-2xl font-black mb-1 text-slate-900 text-center">ShiftMaster Pro</h2>
+          <p className="text-slate-500 mb-8 text-xs text-center">ระบบลงเวลางานและคำนวณเงินเดือนพนักงานอัจฉริยะ</p>
+
+          {loginRole === "select" && (
+            <div className="space-y-3">
+              <button 
+                type="button"
+                onClick={() => setLoginRole("employee")}
+                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3.5 px-4 rounded-2xl transition flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-indigo-950/10"
+              >
+                <Clock className="w-4 h-4" />
+                <span>สำหรับพนักงาน (ลงเวลาผ่านมือถือส่วนตัว)</span>
+              </button>
+              
+              <div className="flex items-center my-4">
+                <div className="flex-1 h-px bg-slate-200"></div>
+                <span className="px-3 text-[10px] text-slate-400 font-semibold uppercase tracking-wider">หรือ</span>
+                <div className="flex-1 h-px bg-slate-200"></div>
+              </div>
+
+              <button 
+                type="button"
+                onClick={() => setLoginRole("owner")}
+                className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold py-3.5 px-4 rounded-2xl transition flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Users className="w-4 h-4" />
+                <span>สำหรับเจ้าของร้าน (จัดการระบบ & เงินเดือน)</span>
+              </button>
+            </div>
+          )}
+
+          {loginRole === "owner" && (
+            <div className="space-y-4 text-left">
+              <h3 className="text-lg font-bold text-slate-900 mb-1 text-center">เข้าสู่ระบบเจ้าของร้าน</h3>
+              <p className="text-xs text-slate-500 mb-6 text-center">เพื่อเข้าจัดการพนักงาน คำนวณเบี้ยประ ค่าล่วงเวลา และเช็ครายรายงานยอดสรุป</p>
+
+              <button 
+                type="button"
+                onClick={signInWithGoogle}
+                className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold py-3.5 px-4 rounded-2xl transition flex items-center justify-center gap-2.5 cursor-pointer shadow-lg shadow-slate-950/20"
+              >
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
+                  <path fill="currentColor" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+                  <path fill="currentColor" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+                  <path fill="currentColor" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l3.66-2.85z"/>
+                  <path fill="currentColor" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.85c.87-2.6 3.3-4.53 6.16-4.53z"/>
+                </svg>
+                <span>เข้าสู่ระบบด้วย Google</span>
+              </button>
+
+              <button 
+                type="button"
+                onClick={() => setLoginRole("select")}
+                className="w-full border border-slate-200 hover:bg-slate-50 text-slate-600 font-semibold py-3 px-4 rounded-xl text-xs transition cursor-pointer text-center"
+              >
+                ย้อนกลับ
+              </button>
+            </div>
+          )}
+
+          {loginRole === "employee" && (
+            <div className="space-y-4 text-left">
+              <h3 className="text-lg font-bold text-slate-900 mb-1 text-center">สแตมป์งานด้วยมือถือตนเอง</h3>
+              <p className="text-xs text-slate-500 mb-4 text-center">
+                กรุณากรอกรหัสร้านค้าที่ได้รับจากเจ้าของร้าน เพื่อทำการเชื่อมต่อกับฐานข้อมูลเวลาทำงานของร้านค้าคุณ
+              </p>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1.5">รหัสร้านค้า (Shop Code / ID)</label>
+                <input 
+                  type="text"
+                  placeholder="เช่น AIS-DEV-..."
+                  className="w-full border border-slate-300 rounded-2xl px-3 py-3 text-xs font-mono focus:outline-none focus:border-indigo-600 bg-slate-50 focus:bg-white"
+                  value={staffShopInput}
+                  onChange={(e) => {
+                    setStaffShopInput(e.target.value);
+                    setStaffShopError(null);
+                  }}
+                />
+              </div>
+
+              {staffShopError && (
+                <div className="bg-red-50 border border-red-100 rounded-xl p-3 text-[11px] text-red-600 flex items-start gap-1.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{staffShopError}</span>
+                </div>
+              )}
+
+              <button 
+                type="button"
+                onClick={() => {
+                  if (!staffShopInput.trim()) {
+                    setStaffShopError("กรุณากรอกรหัสร้านค้า");
+                    return;
+                  }
+                  localStorage.setItem("shiftmaster_staff_shop_id", staffShopInput.trim());
+                  localStorage.setItem("shiftmaster_employee_mode", "true");
+                  setStaffShopId(staffShopInput.trim());
+                  setEmployeeMode(true);
+                }}
+                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 px-4 rounded-2xl transition flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-indigo-950/10"
+              >
+                <span>เชื่อมต่อระบบร้านค้า</span>
+              </button>
+
+              <button 
+                type="button"
+                onClick={() => setLoginRole("select")}
+                className="w-full border border-slate-200 hover:bg-slate-50 text-slate-600 font-semibold py-3 px-4 rounded-xl text-xs transition cursor-pointer text-center"
+              >
+                ย้อนกลับ
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (!isReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-100 text-slate-600 font-sans">
+        <div className="flex flex-col items-center">
+          <Clock className="w-12 h-12 mb-4 text-indigo-500 animate-pulse" />
+          <p className="text-lg">กำลังซิงค์ข้อมูลลงเครื่อง...</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div id="app-root" className="flex h-screen bg-slate-50 font-sans text-slate-800 overflow-hidden antialiased relative">
+      {/* Sidebar Backdrop Overlay on Mobile */}
+      {isSidebarOpen && (
+        <div 
+          className="fixed inset-0 bg-black/60 backdrop-blur-xs z-40 lg:hidden transition-opacity duration-300"
+          onClick={() => setIsSidebarOpen(false)}
+        />
+      )}
+
+      {/* Sidebar */}
+      <aside className={`fixed inset-y-0 left-0 w-64 bg-slate-900 text-white flex flex-col shrink-0 overflow-y-auto z-50 lg:static lg:translate-x-0 transition-transform duration-300 ease-in-out ${
+        isSidebarOpen ? "translate-x-0 shadow-2xl" : "-translate-x-full"
+      }`}>
+        <div className="p-6 flex items-center justify-between border-b border-slate-800/60">
+          <div className="flex items-center gap-3">
+            <div className="w-8 h-8 bg-indigo-500 rounded-lg flex items-center justify-center font-bold text-xl shrink-0">S</div>
+            <h1 className="text-xl font-bold tracking-tight">ShiftMaster <span className="text-indigo-400">Pro</span></h1>
+          </div>
+          {/* Mobile Close Button */}
+          <button 
+            onClick={() => setIsSidebarOpen(false)}
+            className="p-1.5 rounded-lg hover:bg-slate-800 lg:hidden text-slate-400 hover:text-white cursor-pointer transition-colors"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+        <nav className="flex-1 px-4 space-y-2 mt-6 text-left">
+          <button
+            onClick={() => handleTabClick("stamp")}
+            className={`w-full flex items-center justify-start gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+              activeTab === "stamp" ? "bg-indigo-600 text-white shadow-lg shadow-indigo-900/50" : "hover:bg-slate-800 text-slate-400"
+            }`}
+          >
+            <Clock className="w-5 h-5 opacity-80" />
+            <span>Dashboard</span>
+          </button>
+          
+          {!employeeMode && (
+            <>
+              <button
+                onClick={() => handleTabClick("employees")}
+                className={`w-full flex items-center justify-between px-4 py-3 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                  activeTab === "employees" ? "bg-indigo-600 text-white shadow-lg shadow-indigo-900/50" : "hover:bg-slate-800 text-slate-400"
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <Users className="w-5 h-5 opacity-80" />
+                  <span>Staff Management</span>
+                </div>
+                {!isAdminMode && <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
+              </button>
+              <button
+                onClick={() => handleTabClick("reports")}
+                className={`w-full flex items-center justify-between px-4 py-3 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                  activeTab === "reports" ? "bg-indigo-600 text-white shadow-lg shadow-indigo-900/50" : "hover:bg-slate-800 text-slate-400"
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <FileSpreadsheet className="w-5 h-5 opacity-80" />
+                  <span>Payroll & OT</span>
+                </div>
+                {!isAdminMode && <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
+              </button>
+              <button
+                onClick={() => handleTabClick("settings")}
+                className={`w-full flex items-center justify-between px-4 py-3 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                  activeTab === "settings" ? "bg-indigo-600 text-white shadow-lg shadow-indigo-900/50" : "hover:bg-slate-800 text-slate-400"
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <Settings className="w-5 h-5 opacity-80" />
+                  <span>ตั้งค่าระบบ</span>
+                </div>
+                {!isAdminMode && <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
+              </button>
+            </>
+          )}
+        </nav>
+        <div className="p-6 space-y-4">
+          {employeeMode ? (
+            <div className="space-y-4">
+              <div className="bg-slate-800/40 border border-slate-700/30 rounded-2xl p-3 flex flex-col gap-1 text-left">
+                <span className="text-[10px] uppercase tracking-wider font-semibold text-indigo-400">สถานะการเชื่อมต่อ</span>
+                <span className="text-xs font-bold text-white truncate">{settings.storeName || "กำลังโหลดร้านค้า..."}</span>
+                <span className="text-[10px] text-slate-400 font-mono truncate">ID: {staffShopId}</span>
+              </div>
+              
+              <button 
+                onClick={() => {
+                  const pin = prompt("กรุณากรอกรหัสผ่านผู้ดูแล (Admin PIN) เพื่อออกจากโหมดพนักงาน:");
+                  if (pin === null) return;
+                  const correctPin = settings.adminPin || "9999";
+                  if (pin === correctPin) {
+                    localStorage.removeItem("shiftmaster_employee_mode");
+                    localStorage.removeItem("shiftmaster_staff_shop_id");
+                    setEmployeeMode(false);
+                    setStaffShopId("");
+                    setLoginRole("select");
+                  } else {
+                    alert("รหัสผ่านผู้ดูแลไม่ถูกต้อง!");
+                  }
+                }}
+                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-red-800 text-red-400 hover:text-white hover:bg-red-950 transition text-sm font-medium cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+                <span>ออกจากโหมดพนักงาน</span>
+              </button>
+            </div>
+          ) : (
+            <>
+              {/* User profile info */}
+              {user && (
+                <div className="bg-slate-800/40 border border-slate-700/30 rounded-2xl p-3 flex items-center gap-3">
+                  {user.photoURL ? (
+                    <img 
+                      src={user.photoURL} 
+                      alt={user.displayName || "User"} 
+                      className="w-9 h-9 rounded-full border border-slate-700 select-none pointer-events-none" 
+                      referrerPolicy="no-referrer" 
+                    />
+                  ) : (
+                    <div className="w-9 h-9 rounded-full bg-slate-700 flex items-center justify-center font-bold text-xs text-indigo-400 select-none">
+                      {user.email?.charAt(0).toUpperCase() || "U"}
+                    </div>
+                  )}
+                  <div className="flex flex-col min-w-0 text-left">
+                    <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-400 block">บัญชีปัจจุบัน</span>
+                    <span className="text-xs font-semibold text-slate-200 truncate block">{user.displayName || "ผู้ใช้ระบบ"}</span>
+                    <span className="text-[10px] text-slate-400 truncate block">{user.email}</span>
+                  </div>
+                </div>
+              )}
+
+              {/* Admin mode toggle indicator */}
+              <div className="bg-slate-800/80 border border-slate-700/50 rounded-2xl p-4 flex flex-col gap-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-400">สถานะแผงควบคุม</span>
+                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                    isAdminMode ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20" : "bg-amber-500/10 text-amber-400 border border-amber-500/20"
+                  }`}>
+                    {isAdminMode ? "ADMIN MODE" : "EMPLOYEE MODE"}
+                  </span>
+                </div>
+                {isAdminMode ? (
+                  <button 
+                    onClick={() => {
+                      setIsAdminMode(false);
+                      setActiveTab("stamp");
+                    }}
+                    className="w-full bg-slate-700 hover:bg-slate-600 hover:text-white text-slate-300 font-bold py-2 rounded-xl transition text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>ล็อคแผงควบคุม (Lock)</span>
+                  </button>
+                ) : (
+                  <button 
+                    onClick={() => {
+                      setPendingTab("stamp");
+                      setAdminUnlockInput("");
+                      setAdminUnlockError(null);
+                      setShowAdminUnlockModal(true);
+                    }}
+                    className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 rounded-xl transition text-xs flex items-center justify-center gap-1.5 shadow-md shadow-indigo-900/50 cursor-pointer"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>ปลดล็อคผู้ดูแล (Unlock)</span>
+                  </button>
+                )}
+              </div>
+
+              <button 
+                onClick={() => auth.signOut()}
+                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-700 text-slate-400 hover:text-white hover:bg-slate-800 transition text-sm font-medium cursor-pointer"
+              >
+                ออกจากระบบ
+              </button>
+            </>
+          )}
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+        {/* Header */}
+        <header className="h-20 bg-white border-b border-slate-200 px-4 sm:px-8 flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-3">
+            {/* Mobile Sidebar Toggle Button */}
+            <button
+              onClick={() => setIsSidebarOpen(true)}
+              className="p-2 -ml-2 rounded-xl hover:bg-slate-100 lg:hidden text-slate-600 cursor-pointer transition-colors"
+            >
+              <Menu className="w-6 h-6" />
+            </button>
+            <div className="flex flex-col">
+              <p className="text-xs text-slate-500 font-semibold uppercase tracking-wider line-clamp-1">{settings.storeName || "ระบบบันทึกเวลาทำงาน"}</p>
+              <h2 className="text-xl font-bold text-slate-800">{formatThaiDate(todayStr)}</h2>
+            </div>
+          </div>
+          <div className="flex items-center gap-6">
+            {/* Active User Account Display */}
+            {user && (
+              <div className="flex items-center gap-2.5 bg-slate-50 border border-slate-200/80 rounded-2xl p-1.5 pr-4 select-none">
+                {user.photoURL ? (
+                  <img 
+                    src={user.photoURL} 
+                    alt={user.displayName || "User"} 
+                    className="w-8 h-8 rounded-xl border border-slate-200/60 shadow-sm select-none pointer-events-none" 
+                    referrerPolicy="no-referrer" 
+                  />
+                ) : (
+                  <div className="w-8 h-8 rounded-xl bg-indigo-500 text-white flex items-center justify-center font-bold text-sm">
+                    {user.email?.charAt(0).toUpperCase() || "U"}
+                  </div>
+                )}
+                <div className="flex flex-col text-left min-w-0">
+                  <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider leading-none mb-0.5">ผู้ใช้ปัจจุบัน</span>
+                  <span className="text-xs font-bold text-slate-700 truncate max-w-[120px] sm:max-w-[180px] leading-tight">
+                    {user.displayName || user.email}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <div className="text-right hidden sm:block">
+              <p className="text-2xl font-mono font-bold text-slate-800">{wallTime.toLocaleTimeString()}</p>
+              <p className="text-[10px] text-slate-400">Current Server Time</p>
+            </div>
+            <div className="w-10 h-10 rounded-full bg-slate-200 border border-slate-300 flex items-center justify-center text-slate-500 shrink-0">
+              <Clock className="w-5 h-5"/>
+            </div>
+          </div>
+        </header>
+
+        {/* Content Area */}
+        <main className="flex-1 overflow-y-auto p-4 sm:p-8 flex flex-col gap-6 w-full max-w-7xl mx-auto">
+
+
+
+        {/* ======================================= */}
+        {/* =       TAB 1: STAMP WORK HOURS       = */}
+        {/* ======================================= */}
+        {activeTab === "stamp" && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+            
+            {/* Left Hand: Real-Time Wall Clock Station */}
+            <div className="lg:col-span-5 flex flex-col h-full">
+              
+              {/* Grand Clock Card */}
+              <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm p-8 text-center relative overflow-hidden flex-1 flex flex-col items-center justify-center min-h-[400px]">
+                <div className="absolute top-0 inset-x-0 h-1.5 bg-gradient-to-r from-indigo-500 via-sky-500 to-amber-500"></div>
+                
+                <span className="text-xs uppercase font-semibold text-slate-400 tracking-widest mb-2 flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
+                  เครื่องบันทึกเวลาประจำร้าน (STAMP CLOCK)
+                </span>
+                
+                {/* Large Clock Display */}
+                <span className="text-5xl md:text-6xl lg:text-7xl font-mono font-bold tracking-tight text-slate-900 my-6 select-none drop-shadow-xs">
+                  {wallTime.toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                </span>
+                
+                {/* Visual date representation */}
+                <div className="bg-slate-50 border border-slate-100 rounded-2xl px-6 py-3 mt-2 shadow-xs">
+                  <span className="text-md md:text-lg font-bold text-slate-850">
+                    {formatThaiDate(todayStr)}
+                  </span>
+                </div>
+
+                <div className="mt-6 flex gap-1 items-center text-[11px] text-amber-600 bg-amber-50 px-3 py-1.5 rounded-xl border border-amber-100/50">
+                  <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
+                  <span>เกณฑ์เข้างานตรงเวลา: <b>{settings.workStartTime} น.</b> (สายปรับหลังจาก {settings.gracePeriodMinutes} นาที)</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Right Hand: Employee Selector and PIN login station */}
+            <div className="lg:col-span-7">
+              <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm p-6 flex flex-col h-full min-h-[500px]">
+                
+                {/* Title & Auto-Refresh Indicator */}
+                <div className="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-bold text-slate-900">ขั้นที่ 1: เลือกรายชื่อพนักงานของคุณ</h2>
+                    <p className="text-xs text-slate-500">กรุณาเลือกชื่อของท่านเพื่อทำรายการ เข้างาน (Clock In) หรือ ออกงาน (Clock Out)</p>
+                  </div>
+                  
+                  {/* Auto-Refresh Status Indicator */}
+                  <div className="flex items-center gap-2 bg-slate-50 border border-slate-200/60 rounded-2xl px-3.5 py-1.5 self-start sm:self-auto shadow-3xs">
+                    <span className="relative flex h-2 w-2">
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                      <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                    </span>
+                    <span className="text-[10px] font-semibold text-slate-600 font-mono flex items-center gap-1">
+                      <span>ซิงค์สดอัตโนมัติ:</span>
+                      <span className="text-indigo-600 font-bold w-6 text-center">{refreshCountdown}s</span>
+                    </span>
+                    <button 
+                      type="button"
+                      title="กดเพื่อรีเฟรชข้อมูลทันที"
+                      onClick={handleManualRefresh}
+                      disabled={isRefreshing}
+                      className="p-1 rounded-lg hover:bg-slate-200 text-slate-400 hover:text-slate-700 transition cursor-pointer flex items-center justify-center disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      <RotateCw className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin text-indigo-600" : ""}`} />
+                    </button>
+                  </div>
+                </div>
+
+
+
+                {/* State: No Employee Selected yet */}
+                {!selectedEmpId ? (
+                  <div className="flex flex-wrap gap-2.5 flex-grow overflow-y-auto max-h-[450px] pr-2 py-1">
+                    {employees.filter(emp => emp.isActive).map((emp) => {
+                      // Check if they clocked in today
+                      const todayRecord = attendance.find(a => a.employeeId === emp.id && a.date === todayStr);
+                      const hasIn = todayRecord?.clockIn;
+                      const hasOut = todayRecord?.clockOut;
+
+                      // Determine active status light
+                      let statusText = "ยังไม่เข้างาน";
+                      let statusColor = "bg-slate-300";
+                      let statusBg = "bg-slate-100";
+                      let statusTextColor = "text-slate-500";
+                      let pulseClass = "";
+
+                      if (hasIn && !hasOut) {
+                        statusText = "กำลังทำงาน";
+                        statusColor = "bg-emerald-500";
+                        statusBg = "bg-emerald-50/80";
+                        statusTextColor = "text-emerald-700";
+                        pulseClass = "animate-ping";
+                      } else if (hasIn && hasOut) {
+                        statusText = "เลิกงานแล้ว";
+                        statusColor = "bg-blue-500";
+                        statusBg = "bg-blue-50";
+                        statusTextColor = "text-blue-700";
+                      } else {
+                        statusText = "ยังไม่ลงเวลา";
+                        statusColor = "bg-amber-400";
+                        statusBg = "bg-amber-50/50";
+                        statusTextColor = "text-amber-700 font-medium";
+                        pulseClass = "animate-pulse";
+                      }
+
+                      return (
+                        <button
+                          key={emp.id}
+                          className="inline-flex items-center gap-2.5 px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-left transition-all duration-200 hover:border-indigo-500 hover:bg-slate-50/30 hover:shadow-xs hover:-translate-y-0.5 cursor-pointer relative group shrink-0"
+                          onClick={() => {
+                            setSelectedEmpId(emp.id);
+                            setPinInput("");
+                            setShowPinError(false);
+                          }}
+                        >
+                          {/* Compact Avatar with Pulse status dot */}
+                          <div className="relative shrink-0">
+                            <div className={`w-8 h-8 rounded-lg text-white font-bold text-xs flex items-center justify-center ${emp.avatarColor} shadow-inner transition-transform duration-300 group-hover:scale-105`}>
+                              {emp.name.substring(0, 2)}
+                            </div>
+                            <span className="absolute -bottom-0.5 -right-0.5 flex h-2 w-2">
+                              {pulseClass && (
+                                <span className={`absolute inline-flex h-full w-full rounded-full opacity-75 ${pulseClass} ${statusColor}`}></span>
+                              )}
+                              <span className={`relative inline-flex rounded-full h-2 w-2 border border-white ${statusColor}`}></span>
+                            </span>
+                          </div>
+
+                          <div className="min-w-0">
+                            <span className="block font-bold text-slate-800 text-xs tracking-wide group-hover:text-indigo-600 transition-colors">
+                              {emp.name}
+                            </span>
+                            <div className="flex items-center gap-1.5 mt-0.5">
+                              <span className="text-[9px] font-medium text-slate-400 block tracking-normal">
+                                {emp.role}
+                              </span>
+                              {hasIn && (
+                                <span className={`text-[8px] font-mono font-bold px-1 py-0.2 rounded ${hasOut ? "bg-blue-50 text-blue-600" : "bg-emerald-50 text-emerald-600"}`}>
+                                  {hasIn.substring(0, 5)} น. {hasOut ? ` - ${hasOut.substring(0, 5)} น.` : ""}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  // State: Employee is Selected -> Keyboard PIN Screen
+                  (() => {
+                    const activeEmp = employees.find(e => e.id === selectedEmpId)!;
+                    const todayRecord = attendance.find(a => a.employeeId === activeEmp.id && a.date === todayStr);
+
+                    return (
+                      <div className="flex-grow flex flex-col justify-between">
+                        
+                        {/* Selector Header Bar */}
+                        <div className="flex items-center justify-between bg-slate-50 px-4 py-3 rounded-2xl border border-slate-100 mb-4 animate-slideDown">
+                          <div className="flex items-center gap-3">
+                            <div className={`w-10 h-10 rounded-xl text-white font-bold flex items-center justify-center ${activeEmp.avatarColor}`}>
+                              {activeEmp.name.substring(0, 2)}
+                            </div>
+                            <div>
+                              <h4 className="font-bold text-sm text-slate-900">กำลังเลือก: {activeEmp.name}</h4>
+                              <p className="text-[10px] text-slate-500">{activeEmp.role} | PIN เพื่อยืนยันตัวตน</p>
+                            </div>
+                          </div>
+                          <button 
+                            className="bg-slate-200 hover:bg-slate-300 text-slate-600 rounded-lg p-1.5 hover:text-slate-900 transition flex items-center gap-1 text-xs font-semibold cursor-pointer"
+                            onClick={() => setSelectedEmpId("")}
+                          >
+                            <X className="w-4 h-4" />
+                            <span>กลับไปเลือกชื่อ</span>
+                          </button>
+                        </div>
+
+                        {/* PIN Code Box */}
+                        <div className="flex flex-col items-center justify-center gap-4 py-2">
+                          
+                          {/* PIN input visualization */}
+                          <div className="flex flex-col items-center justify-center text-center w-full">
+                            <span className="text-xs uppercase font-semibold text-slate-400 tracking-wider mb-2">ใส่รหัสผ่านพนักงาน</span>
+                            <div className="flex gap-3 my-2 justify-center">
+                              {[0, 1, 2, 3].map((idx) => (
+                                <div 
+                                  key={idx} 
+                                  className={`w-12 h-14 rounded-2xl border-2 flex items-center justify-center text-2xl font-bold transition-all ${
+                                    pinInput.length > idx 
+                                      ? "bg-slate-800 border-slate-800 text-white shadow-sm scale-110" 
+                                      : "border-slate-300 bg-slate-50"
+                                  }`}
+                                >
+                                  {pinInput.length > idx ? "•" : ""}
+                                </div>
+                              ))}
+                            </div>
+
+                            {showPinError && (
+                              <div className="flex items-center gap-1 text-xs text-red-600 bg-red-50 py-1.5 px-3 rounded-lg border border-red-100 mt-2 animate-bounce">
+                                <AlertCircle className="w-4 h-4" />
+                                <span>รหัส PIN ไม่ถูกต้อง กรุณาลองใหม่</span>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Visual keypad */}
+                          <div className="w-full">
+                            <div className="grid grid-cols-3 gap-2 px-4 max-w-[260px] mx-auto">
+                              {["1", "2", "3", "4", "5", "6", "7", "8", "9", "C", "0", "⌫"].map((num) => (
+                                <button
+                                  key={num}
+                                  className={`h-11 rounded-xl text-md font-bold transition active:scale-95 cursor-pointer ${
+                                    num === "C"
+                                      ? "bg-rose-50 text-rose-600 hover:bg-rose-100"
+                                      : num === "⌫"
+                                      ? "bg-amber-50 text-amber-600 hover:bg-amber-100"
+                                      : "bg-slate-100 text-slate-800 hover:bg-slate-200"
+                                  }`}
+                                  onClick={() => handlePinKeyPress(num)}
+                                >
+                                  {num}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          {/* Info on state status to show if verified */}
+                          <div className="mt-2 pt-3 border-t border-slate-100 w-full text-left text-xs text-slate-500 leading-relaxed bg-slate-50 p-3 rounded-2xl max-w-[300px] mx-auto">
+                            <span className="font-bold text-slate-700 block mb-1">สถานะวันนี้:</span>
+                            <p>
+                              {todayRecord?.clockIn 
+                                ? `ลงเวลาเข้าแล้วเมื่อ: ${todayRecord.clockIn.substring(0, 5)} น. (สถานะ: ${todayRecord.status === "late" ? "เข้างานสาย" : "ตรงเวลา"})`
+                                : "ยังไม่ได้ลงเวลาเข้างานในระบบ"
+                              }
+                            </p>
+                            <p className="mt-1">
+                              {todayRecord?.clockOut 
+                                ? `ลงเวลาออกแล้วเมื่อ: ${todayRecord.clockOut.substring(0, 5)} น.` 
+                                : "ยังไม่มีประวัติเวลาออกงาน"
+                              }
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Stamping core actions - ONLY unlocked when 4 digits typed */}
+                        <div className="mt-6 pt-4 border-t border-slate-100 space-y-3">
+                          <div className="flex gap-4">
+                            <button
+                              disabled={pinInput.length !== 4}
+                              className={`flex-1 py-5 rounded-2xl flex flex-col items-center justify-center gap-1 shadow-sm transition active:scale-95 text-white font-bold text-lg ${
+                                pinInput.length === 4 
+                                  ? "bg-indigo-600 hover:bg-indigo-700 shadow-indigo-200 cursor-pointer" 
+                                  : "bg-slate-300 text-slate-500 cursor-not-allowed border-transparent"
+                              }`}
+                              onClick={() => handleStampAction("in")}
+                            >
+                              <span>Clock In</span>
+                            </button>
+                            
+                            <button
+                              disabled={pinInput.length !== 4}
+                              className={`flex-1 py-5 rounded-2xl flex flex-col items-center justify-center gap-1 shadow-sm transition active:scale-95 font-bold text-lg ${
+                                pinInput.length === 4 
+                                  ? "bg-white border-2 border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer" 
+                                  : "bg-white border-2 border-slate-100 text-slate-400 cursor-not-allowed"
+                              }`}
+                              onClick={() => handleStampAction("out")}
+                            >
+                              <span>Clock Out</span>
+                            </button>
+                          </div>
+
+                          <button
+                            disabled={pinInput.length !== 4}
+                            className={`w-full py-4 rounded-xl flex items-center justify-center gap-2 transition active:scale-95 font-bold text-sm ${
+                              pinInput.length === 4 
+                                ? "bg-slate-800 hover:bg-slate-700 text-white shadow-sm cursor-pointer" 
+                                : "bg-slate-100 text-slate-400 cursor-not-allowed"
+                            }`}
+                            onClick={handleViewEmployeeHistory}
+                          >
+                            <Calendar className="w-4 h-4" />
+                            <span>ดูประวัติการลงเวลาเดือนนี้ (Attendance History)</span>
+                          </button>
+
+                          <button
+                            disabled={pinInput.length !== 4}
+                            className={`w-full py-3.5 rounded-xl flex items-center justify-center gap-2 transition active:scale-95 font-bold text-sm ${
+                              pinInput.length === 4 
+                                ? "bg-slate-100 hover:bg-slate-200 text-slate-700 shadow-xs cursor-pointer border border-slate-200" 
+                                : "bg-slate-50 text-slate-400 cursor-not-allowed border-transparent"
+                            }`}
+                            onClick={handleOpenChangePinModal}
+                          >
+                            <KeyRound className="w-4 h-4" />
+                            <span>เปลี่ยนรหัสผ่านของฉัน (Change My PIN)</span>
+                          </button>
+                        </div>
+
+                      </div>
+                    );
+                  })()
+                )}
+
+              </div>
+            </div>
+
+          </div>
+        )}
+
+        {/* STAMP SUCCESS FEEDBACK MODAL ACTION */}
+        {stampSuccessMessage && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 text-center relative overflow-hidden animate-scaleUp">
+              <div className="absolute top-0 inset-x-0 h-2 bg-emerald-500"></div>
+              
+              <div className="w-16 h-16 rounded-full bg-emerald-100 text-indigo-600 flex items-center justify-center mx-auto mb-4 border border-indigo-200">
+                <CheckCircle2 className="w-10 h-10" />
+              </div>
+
+              <h3 className="text-xl font-bold text-slate-900 mb-1">
+                {stampSuccessMessage.type === "in" ? "บันทึกเวลาเข้างานสำเร็จ!" : "บันทึกเวลาออกงานสำเร็จ!"}
+              </h3>
+              <p className="text-sm text-slate-500 mb-4">{settings.storeName || "ระบบบันทึกเวลาทำงาน"}</p>
+
+              <div className="bg-slate-50 rounded-2xl p-4 text-left border border-slate-100/60 mb-5 text-sm space-y-1.5">
+                <p>👤 <b>ชื่อพนักงาน:</b> {stampSuccessMessage.employeeName}</p>
+                <p>📅 <b>วันที่บันทึก:</b> {formatThaiDate(todayStr)}</p>
+                <p>⏰ <b>เวลารายงาน:</b> {stampSuccessMessage.time} น.</p>
+                {stampSuccessMessage.type === "in" && (
+                  <p>📌 <b>สถานะ:</b> {stampSuccessMessage.status === "late" ? (
+                    <span className="text-red-600 font-semibold bg-red-50 px-2 py-0.5 rounded">สาย ({stampSuccessMessage.lateMin} นาที)</span>
+                  ) : (
+                    <span className="text-emerald-700 font-semibold bg-emerald-50 px-2 py-0.5 rounded">ตรงเวลาปกติ (On-Time)</span>
+                  )}</p>
+                )}
+                {stampSuccessMessage.notes && (
+                  <p className="border-t border-slate-200/50 pt-2 mt-2 text-xs text-slate-600">⏱️ {stampSuccessMessage.notes}</p>
+                )}
+              </div>
+
+              <button
+                className="w-full bg-slate-900 hover:bg-slate-800 text-white py-3 rounded-xl font-bold text-sm transition"
+                onClick={() => setStampSuccessMessage(null)}
+              >
+                เสร็จสิ้น / ยืนยันปิดหน้าต่าง (OK)
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* CUSTOM DELETE EMPLOYEE CONFIRMATION MODAL */}
+        {employeeToDelete && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 text-center relative overflow-hidden animate-scaleUp">
+              <div className="absolute top-0 inset-x-0 h-1.5 bg-rose-500"></div>
+              
+              <div className="w-16 h-16 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center mx-auto mb-4 border border-rose-200">
+                <Trash2 className="w-8 h-8" />
+              </div>
+
+              <h3 className="text-xl font-bold text-slate-900 mb-2">
+                ยืนยันการลบพนักงาน?
+              </h3>
+              <p className="text-sm text-slate-500 mb-6">
+                คุณต้องการลบพนักงาน <span className="font-bold text-slate-800">"{employeeToDelete.name}"</span> ออกจากระบบอย่างถาวรใช่หรือไม่? การดำเนินการนี้ไม่สามารถย้อนคืนได้
+              </p>
+
+              <div className="flex gap-3">
+                <button
+                  type="button"
+                  className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 py-3 rounded-xl font-bold text-sm transition cursor-pointer"
+                  onClick={() => setEmployeeToDelete(null)}
+                >
+                  ยกเลิก (Cancel)
+                </button>
+                <button
+                  type="button"
+                  className="flex-1 bg-rose-600 hover:bg-rose-700 text-white py-3 rounded-xl font-bold text-sm transition cursor-pointer"
+                  onClick={handleConfirmDeleteEmployee}
+                >
+                  ยืนยันลบพนักงาน
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* GPS SCANNING LOADING OVERLAY */}
+        {gpsChecking && (
+          <div className="fixed inset-0 bg-black/70 backdrop-blur-md flex flex-col items-center justify-center z-[100] p-4 text-center">
+            <div className="bg-slate-900 text-white rounded-3xl p-8 max-w-sm w-full border border-slate-800 shadow-2xl flex flex-col items-center animate-scaleUp">
+              <div className="relative w-20 h-20 flex items-center justify-center mb-6">
+                <span className="absolute animate-ping inline-flex h-full w-full rounded-full bg-indigo-500 opacity-30"></span>
+                <span className="absolute animate-pulse inline-flex h-16 w-16 rounded-full bg-indigo-600/50 opacity-55"></span>
+                <div className="relative w-14 h-14 rounded-full bg-indigo-600 flex items-center justify-center border border-indigo-400">
+                  <Navigation className="w-7 h-7 text-white animate-spin" />
+                </div>
+              </div>
+              <h3 className="text-lg font-bold text-slate-100 mb-2">กำลังดึงและตรวจสอบพิกัด GPS...</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                ระบบรักษาความปลอดภัยกำลังค้นหาตำแหน่งพิกัดของท่าน เพื่อตรวจสอบความถูกต้องกับแผนผังพิกัดร้านค้า กรุณารอสักครู่...
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* GPS ERROR / OUTSIDE RANGE RESTRICTION MODAL */}
+        {gpsErrorModal && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-[100] p-4">
+            <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 text-center relative overflow-hidden animate-scaleUp">
+              <div className="absolute top-0 inset-x-0 h-1.5 bg-amber-500"></div>
+              
+              <div className="w-16 h-16 rounded-full bg-amber-50 text-amber-600 flex items-center justify-center mx-auto mb-4 border border-amber-200">
+                <MapPin className="w-8 h-8 animate-bounce" />
+              </div>
+
+              <h3 className="text-lg font-bold text-slate-900 mb-2">
+                {gpsErrorModal.title}
+              </h3>
+              
+              <p className="text-xs text-slate-500 mb-4 px-2 leading-relaxed">
+                {gpsErrorModal.message}
+              </p>
+
+              {gpsErrorModal.distance !== undefined && gpsErrorModal.requiredRadius !== undefined && (
+                <div className="bg-slate-50 rounded-2xl p-4 text-left border border-slate-100 mb-6 text-xs space-y-2">
+                  <div className="flex justify-between items-center border-b border-slate-100 pb-1.5">
+                    <span className="text-slate-500">📍 ระยะห่างอนุญาต (สูงสุด):</span>
+                    <span className="font-bold text-slate-800">{gpsErrorModal.requiredRadius} เมตร</span>
+                  </div>
+                  <div className="flex justify-between items-center text-rose-600 font-semibold">
+                    <span>🏃 ระยะห่างจริงของคุณขณะนี้:</span>
+                    <span className="font-bold text-sm bg-rose-50 px-2 py-0.5 rounded border border-rose-100">{gpsErrorModal.distance} เมตร</span>
+                  </div>
+                  <p className="text-[10px] text-slate-400 pt-1 leading-relaxed text-center block">
+                    * กรุณาเดินทางเข้ามาอยู่ในรัศมีของร้านค้าระยะ {gpsErrorModal.requiredRadius} เมตร เพื่อทำการลงเวลางาน
+                  </p>
+                </div>
+              )}
+
+              <button
+                type="button"
+                className="w-full bg-slate-900 hover:bg-slate-800 text-white py-3 rounded-xl font-bold text-xs transition cursor-pointer"
+                onClick={() => setGpsErrorModal(null)}
+              >
+                รับทราบและตกลง (OK)
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ======================================= */}
+        {/* =     TAB 2: EMPLOYEE MANAGEMENT     = */}
+        {/* ======================================= */}
+        {activeTab === "employees" && (
+          <div>
+            {/* Header + Action buttons */}
+            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-6">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">ระบบบริหารพนักงานและอัตราจ้าง</h2>
+                <p className="text-xs text-slate-500">เพิ่ม ลบ หรือแก้ไขพนักงานของร้าน กำหนดตารางเงินเดือนและรหัสลงเวลา</p>
+              </div>
+              <button
+                className="w-full md:w-auto bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold px-4 py-2.5 rounded-xl shadow-xs flex items-center justify-center gap-1.5 transition active:scale-95 cursor-pointer"
+                onClick={() => {
+                  resetEmpForm();
+                  setShowAddEmpModal(true);
+                }}
+              >
+                <Plus className="w-5 h-5" />
+                <span>เพิ่มพนักงานใหม่ (Hiring)</span>
+              </button>
+            </div>
+
+            {/* Employee Cards Grid */}
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+              {employees.map((emp) => (
+                <div 
+                  key={emp.id} 
+                  className={`bg-white rounded-3xl border border-slate-200/80 shadow-xs overflow-hidden flex flex-col justify-between transition-all hover:shadow-md ${
+                    !emp.isActive ? "opacity-60 grayscale border-zinc-200 line-through" : ""
+                  }`}
+                >
+                  <div className="p-6">
+                    {/* Header line of card */}
+                    <div className="flex items-start justify-between">
+                      <div className="flex items-center gap-3">
+                        <div className={`w-12 h-12 rounded-xl text-white font-bold text-md flex items-center justify-center ${emp.avatarColor} shadow-inner`}>
+                          {emp.name.substring(0, 2)}
+                        </div>
+                        <div>
+                          <h3 className="font-bold text-slate-900 text-md">{emp.name}</h3>
+                          <p className="text-xs text-slate-500 font-semibold">{emp.role}</p>
+                        </div>
+                      </div>
+                      <span className={`text-[10px] uppercase font-bold tracking-wider px-2.5 py-1 rounded-full ${
+                        !emp.isActive 
+                          ? "bg-slate-100 text-slate-400" 
+                          : emp.salaryType === "monthly" 
+                            ? "bg-violet-50 text-violet-700 border border-violet-100" 
+                            : "bg-emerald-50 text-emerald-700 border border-indigo-100"
+                      }`}>
+                        {emp.salaryType === "monthly" ? "รายเดือน" : "รายวัน"}
+                      </span>
+                    </div>
+
+                    {/* Breakdown Parameters list */}
+                    <div className="mt-4 pt-4 border-t border-slate-100 space-y-2 text-xs">
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">💳 อัตราจ้างพื้นฐาน:</span>
+                        <span className="font-bold text-slate-900">
+                          {emp.baseSalary.toLocaleString()} บาท {emp.salaryType === "monthly" ? "/ เดือน" : "/ วัน"}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">⏱️ อัตราโอทีปัดเศษ:</span>
+                        <span className="font-bold text-slate-900">{emp.otRatePerHour} บาท / ชั่วโมง</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">🛑 ค่าปรับเข้างานสาย:</span>
+                        <span className="font-bold text-red-600">{emp.lateDeductionPerMinute} บาท / นาที</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-500">❌ หักขาดงาน (Absent):</span>
+                        <span className="font-bold text-amber-700">{emp.absentDeductionPerDay} บาท / วัน</span>
+                      </div>
+                      <div className="flex justify-between items-center">
+                        <span className="text-slate-500">📅 ตารางวันที่ต้องมาทำงาน:</span>
+                        <div className="flex gap-0.5">
+                          {[1, 2, 3, 4, 5, 6, 0].map((day) => {
+                            const works = emp.workDays.includes(day);
+                            return (
+                              <span 
+                                key={day} 
+                                className={`w-5 h-5 rounded-md flex items-center justify-center text-[9px] font-bold ${
+                                  works 
+                                    ? "bg-slate-800 text-white border border-slate-700" 
+                                    : "bg-slate-100 text-slate-400"
+                                }`}
+                              >
+                                {getThaiShortWeekday(day).substring(0, 1)}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Start Date, Tenure, and Expandable Attendance History */}
+                    <div className="mt-4 pt-4 border-t border-slate-100 space-y-3">
+                      <div className="flex justify-between text-xs">
+                        <span className="text-slate-500">📅 วันเริ่มทำงานวันแรก:</span>
+                        <span className="font-semibold text-slate-900 bg-slate-100 px-2 py-0.5 rounded-md font-mono text-[10px]">
+                          {emp.startDate || getRealLocalDateString(new Date(emp.createdAt))}
+                        </span>
+                      </div>
+                      <div className="flex justify-between items-center text-xs">
+                        <span className="text-slate-500">⏳ อายุการทำงาน:</span>
+                        <span className="font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md text-[10px]">
+                          {(() => {
+                            const dateVal = emp.startDate || getRealLocalDateString(new Date(emp.createdAt));
+                            const tenure = calculateTenure(dateVal);
+                            return tenure.text;
+                          })()}
+                        </span>
+                      </div>
+
+                      <div className="pt-1">
+                        {(() => {
+                          const empLogs = attendance
+                            .filter(log => log.employeeId === emp.id)
+                            .sort((a, b) => b.date.localeCompare(a.date));
+                          const isExpanded = expandedHistoryEmpId === emp.id;
+
+                          return (
+                            <div className="space-y-2">
+                              <button
+                                type="button"
+                                onClick={() => setExpandedHistoryEmpId(isExpanded ? null : emp.id)}
+                                className="w-full flex items-center justify-between text-[11px] font-bold text-indigo-600 hover:text-indigo-800 bg-indigo-50/50 hover:bg-indigo-50 px-2.5 py-1.5 rounded-lg transition cursor-pointer"
+                              >
+                                <span className="flex items-center gap-1.5">
+                                  📋 {isExpanded ? "ซ่อนประวัติลงเวลา" : "ดูประวัติการมาทำงาน"}
+                                </span>
+                                <span className="bg-indigo-100 text-indigo-800 text-[9px] px-1.5 py-0.5 rounded-full font-bold">
+                                  {empLogs.length} รายการ
+                                </span>
+                              </button>
+
+                              {isExpanded && (
+                                <div className="bg-slate-50 border border-slate-100 rounded-xl p-2.5 max-h-44 overflow-y-auto space-y-1.5 text-left animate-fadeIn">
+                                  {empLogs.length === 0 ? (
+                                    <p className="text-[10px] text-slate-400 text-center py-2 font-medium">ไม่มีประวัติการลงเวลาในระบบ</p>
+                                  ) : (
+                                    empLogs.slice(0, 15).map(log => {
+                                      let badgeColor = "bg-slate-100 text-slate-600";
+                                      let statusThai = "เข้างานปกติ";
+                                      if (log.status === "late") {
+                                        badgeColor = "bg-rose-50 text-rose-600 border border-rose-100/60";
+                                        statusThai = `สาย ${log.lateMinutes} นาที`;
+                                      } else if (log.status === "absent") {
+                                        badgeColor = "bg-amber-50 text-amber-700 border border-amber-100/60";
+                                        statusThai = "ขาดงาน";
+                                      } else if (log.status === "half_day") {
+                                        badgeColor = "bg-orange-50 text-orange-600 border border-orange-100/60";
+                                        statusThai = "ครึ่งวัน";
+                                      } else if (log.status === "rest_day") {
+                                        badgeColor = "bg-slate-100 text-slate-500";
+                                        statusThai = "วันหยุดประจำสัปดาห์";
+                                      } else if (log.status === "sick_leave") {
+                                        badgeColor = "bg-blue-50 text-blue-600 border border-blue-100/60";
+                                        statusThai = "ลาป่วย";
+                                      } else if (log.status === "personal_leave") {
+                                        badgeColor = "bg-indigo-50 text-indigo-600 border border-indigo-100/60";
+                                        statusThai = "ลากิจ";
+                                      } else if (log.status === "vacation_leave") {
+                                        badgeColor = "bg-teal-50 text-teal-600 border border-teal-100/60";
+                                        statusThai = "ลาพักร้อน";
+                                      }
+
+                                      return (
+                                        <div key={log.id} className="flex items-center justify-between py-1 border-b border-slate-100/60 last:border-0 text-[10px]">
+                                          <div className="flex flex-col">
+                                            <span className="font-bold text-slate-700">{log.date}</span>
+                                            <span className="text-slate-400 font-mono text-[9px]">
+                                              {log.clockIn ? `IN: ${log.clockIn.substring(0, 5)}` : "IN: -"} | {log.clockOut ? `OUT: ${log.clockOut.substring(0, 5)}` : "OUT: -"}
+                                            </span>
+                                          </div>
+                                          <span className={`px-1.5 py-0.5 rounded-md font-semibold text-[9px] shrink-0 ${badgeColor}`}>
+                                            {statusThai}
+                                          </span>
+                                        </div>
+                                      );
+                                    })
+                                  )}
+                                  {empLogs.length > 15 && (
+                                    <p className="text-[9px] text-slate-400 text-center pt-1">* แสดงเฉพาะ 15 รายการล่าสุด</p>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Card Bottom Panel / Pin displays and control managers */}
+                  <div className="bg-slate-50 px-6 py-4 border-t border-slate-100 flex items-center justify-between">
+                    
+                    {/* Secure PIN toggle visualization */}
+                    <div className="flex items-center gap-1.5 bg-white border border-slate-200/60 px-2.5 py-1.5 rounded-lg text-xs">
+                      <Lock className="w-3.5 h-3.5 text-zinc-400" />
+                      <span className="text-slate-400">PIN:</span>
+                      <button
+                        className="font-mono font-bold tracking-widest text-slate-700 hover:text-slate-900 transition"
+                        onClick={() => setShowPinForEmployeeList(prev => ({ ...prev, [emp.id]: !prev[emp.id] }))}
+                      >
+                        {showPinForEmployeeList[emp.id] ? emp.pin : "•••• (เปิด)"}
+                      </button>
+                    </div>
+
+                    {/* Action Triggers */}
+                    <div className="flex gap-2">
+                      {emp.isActive ? (
+                        <>
+                          <button
+                            type="button"
+                            className="bg-white border border-slate-200/80 hover:border-sky-300 text-neutral-700 hover:text-sky-700 rounded-lg p-2 transition hover:shadow-xs cursor-pointer"
+                            title="แก้ไขพนักงาน"
+                            onClick={() => handleOpenEditModal(emp)}
+                          >
+                            <Edit className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            className="bg-white border border-slate-200/80 hover:border-rose-300 text-neutral-700 hover:text-rose-600 rounded-lg p-2 transition hover:shadow-xs cursor-pointer"
+                            title="ลบพนักงาน / ปิดการใช้งาน"
+                            onClick={() => handleDeleteEmployee(emp.id, emp.name)}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          className="bg-white border border-slate-200/80 hover:border-indigo-300 hover:bg-emerald-50 text-emerald-700 text-xs font-semibold px-2.5 py-1.5 rounded-lg transition"
+                          onClick={() => handleRestoreEmployee(emp.id)}
+                        >
+                          เปิดการใช้งานใหม่
+                        </button>
+                      )}
+                    </div>
+
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* ADD EMPLOYEE MODAL DIALOG */}
+        {showAddEmpModal && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-3xl max-w-xl w-full p-6 shadow-2xl border border-slate-100 relative overflow-hidden animate-scaleUp">
+              <div className="absolute top-0 inset-x-0 h-1.5 bg-gradient-to-r from-indigo-500 to-sky-500"></div>
+
+              <div className="flex justify-between items-center mb-4">
+                <h3 className="text-md font-bold text-slate-900">เพิ่มผู้ประสานงาน / พนักงานใหม่</h3>
+                <h4 className="text-[10px] bg-slate-100 px-2 py-0.5 rounded text-slate-400">NEW ENROLLMENT</h4>
+              </div>
+
+              <form onSubmit={handleAddEmployee} className="space-y-4">
+                
+                {/* Visual Fields groups */}
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">ชื่อ-นามสกุลพนักงาน *</label>
+                    <input 
+                      type="text" 
+                      required
+                      placeholder="เช่น สมชาย มีความรู้สึก"
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-indigo-500"
+                      value={empFormName}
+                      onChange={(e) => setEmpFormName(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">ตำแหน่งในร้าน *</label>
+                    <input 
+                      type="text" 
+                      required
+                      placeholder="เช่น แคชเชียร์, จัดสต็อก"
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-indigo-500"
+                      value={empFormRole}
+                      onChange={(e) => setEmpFormRole(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">ประเภทค่าจ้าง *</label>
+                    <select
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-indigo-500 bg-white"
+                      value={empFormSalaryType}
+                      onChange={(e) => setEmpFormSalaryType(e.target.value as SalaryType)}
+                    >
+                      <option value="monthly">รายเดือนคงที่ (Monthly)</option>
+                      <option value="daily">รายวัน (Daily)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">วันที่เริ่มงาน / วันแรกที่เข้ามา *</label>
+                    <input 
+                      type="date" 
+                      required
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-indigo-500"
+                      value={empFormStartDate}
+                      onChange={(e) => setEmpFormStartDate(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">รหัส PIN ลงเวลา (เลข 4 หลักเท่านั้น) *</label>
+                    <input 
+                      type="text" 
+                      required
+                      maxLength={4}
+                      minLength={4}
+                      placeholder="เช่น 1234"
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-indigo-500 font-mono tracking-widest"
+                      value={empFormPin}
+                      onChange={(e) => setEmpFormPin(e.target.value.replace(/[^0-9]/g, ""))}
+                    />
+                  </div>
+                </div>
+
+                {/* Sub grid for Rates */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 bg-slate-50 p-4 rounded-2xl border border-slate-100">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                      {empFormSalaryType === "monthly" ? "อัตราเดือนฐาน (บาท)" : "อัตราจ้างรายวัน (บาท)"}
+                    </label>
+                    <input 
+                      type="number"
+                      required
+                      min={0}
+                      className="w-full border border-slate-300 rounded-lg px-2 text-center py-1.5 text-xs focus:outline-none focus:border-indigo-500 bg-white"
+                      value={empFormBaseSalary}
+                      onChange={(e) => setEmpFormBaseSalary(Number(e.target.value))}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-1">ค่าโอที (บาท / ชม.)</label>
+                    <input 
+                      type="number"
+                      required
+                      min={0}
+                      className="w-full border border-slate-300 rounded-lg px-2 text-center py-1.5 text-xs focus:outline-none focus:border-indigo-500 bg-white"
+                      value={empFormOtRate}
+                      onChange={(e) => setEmpFormOtRate(Number(e.target.value))}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-1">หักสาย (บาท / นาที)</label>
+                    <input 
+                      type="number"
+                      required
+                      min={0}
+                      className="w-full border border-slate-300 rounded-lg px-2 text-center py-1.5 text-xs focus:outline-none focus:border-indigo-500 bg-white"
+                      value={empFormLateDeduction}
+                      onChange={(e) => setEmpFormLateDeduction(Number(e.target.value))}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-1">หักขาดงาน (บาท / วัน)</label>
+                    <input 
+                      type="number"
+                      required
+                      min={0}
+                      className="w-full border border-slate-300 rounded-lg px-2 text-center py-1.5 text-xs focus:outline-none focus:border-indigo-500 bg-white"
+                      value={empFormAbsentDeduction}
+                      onChange={(e) => setEmpFormAbsentDeduction(Number(e.target.value))}
+                    />
+                  </div>
+                </div>
+
+                {/* Scheduled Days Selector */}
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-2">ตารางทำงานประจำ (ติ๊กวันที่พนักงานต้องเข้าเพื่อคำนวณขาดงานอัตโนมัติ)</label>
+                  <div className="flex gap-2">
+                    {[1, 2, 3, 4, 5, 6, 0].map((day) => {
+                      const selected = empFormWorkDays.includes(day);
+                      return (
+                        <button
+                          type="button"
+                          key={day}
+                          className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition ${
+                            selected 
+                              ? "bg-slate-800 text-white shadow-xs" 
+                              : "bg-slate-100 text-slate-500 hover:bg-slate-200"
+                          }`}
+                          onClick={() => toggleDayInForm(day)}
+                        >
+                          {getThaiShortWeekday(day)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Submits buttons */}
+                <div className="flex gap-3 justify-end pt-4 border-t border-slate-100">
+                  <button
+                    type="button"
+                    className="border border-slate-300 hover:bg-slate-50 text-neutral-700 px-4 py-2 rounded-xl text-sm transition"
+                    onClick={() => setShowAddEmpModal(false)}
+                  >
+                    ยกเลิก / ปิด
+                  </button>
+                  <button
+                    type="submit"
+                    className="bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2 rounded-xl text-sm font-bold shadow-xs transition"
+                  >
+                    บันทึกจ้างพนักงาน
+                  </button>
+                </div>
+
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* EDIT EMPLOYEE MODAL DIALOG */}
+        {showEditEmpModal && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-3xl max-w-xl w-full p-6 shadow-2xl border border-slate-100 relative overflow-hidden animate-scaleUp">
+              <div className="absolute top-0 inset-x-0 h-1.5 bg-sky-500"></div>
+
+              <div className="flex justify-between items-center mb-4">
+                <h3 className="text-md font-bold text-slate-900">แก้ไขข้อมูลพนักงาน</h3>
+                <h4 className="text-[10px] bg-sky-100 px-2 py-0.5 rounded text-sky-600">UPDATE LOGS</h4>
+              </div>
+
+              <form onSubmit={handleSaveEditEmployee} className="space-y-4">
+                
+                {/* Visual Fields groups */}
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">ชื่อ-นามสกุลพนักงาน *</label>
+                    <input 
+                      type="text" 
+                      required
+                      placeholder="เช่น สมชาย มีความรู้สึก"
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500"
+                      value={empFormName}
+                      onChange={(e) => setEmpFormName(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">ตำแหน่งในร้าน *</label>
+                    <input 
+                      type="text" 
+                      required
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500"
+                      value={empFormRole}
+                      onChange={(e) => setEmpFormRole(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">ประเภทค่าจ้าง *</label>
+                    <select
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 bg-white"
+                      value={empFormSalaryType}
+                      onChange={(e) => setEmpFormSalaryType(e.target.value as SalaryType)}
+                    >
+                      <option value="monthly">รายเดือนคงที่ (Monthly)</option>
+                      <option value="daily">รายวัน (Daily)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">วันที่เริ่มงาน / วันแรกที่เข้ามา *</label>
+                    <input 
+                      type="date" 
+                      required
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500"
+                      value={empFormStartDate}
+                      onChange={(e) => setEmpFormStartDate(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">รหัส PIN ลงเวลา (เลข 4 หลักเท่านั้น) *</label>
+                    <input 
+                      type="text" 
+                      required
+                      maxLength={4}
+                      minLength={4}
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 font-mono tracking-widest"
+                      value={empFormPin}
+                      onChange={(e) => setEmpFormPin(e.target.value.replace(/[^0-9]/g, ""))}
+                    />
+                  </div>
+                </div>
+
+                {/* Sub grid for Rates */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 bg-slate-50 p-4 rounded-2xl border border-slate-100">
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                      {empFormSalaryType === "monthly" ? "อัตราเดือนฐาน (บาท)" : "อัตราจ้างรายวัน (บาท)"}
+                    </label>
+                    <input 
+                      type="number"
+                      required
+                      min={0}
+                      className="w-full border border-slate-300 rounded-lg px-2 text-center py-1.5 text-xs focus:outline-none focus:border-sky-500 bg-white"
+                      value={empFormBaseSalary}
+                      onChange={(e) => setEmpFormBaseSalary(Number(e.target.value))}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-1">ค่าโอที (บาท / ชม.)</label>
+                    <input 
+                      type="number"
+                      required
+                      min={0}
+                      className="w-full border border-slate-300 rounded-lg px-2 text-center py-1.5 text-xs focus:outline-none focus:border-sky-500 bg-white"
+                      value={empFormOtRate}
+                      onChange={(e) => setEmpFormOtRate(Number(e.target.value))}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-1">หักสาย (บาท / นาที)</label>
+                    <input 
+                      type="number"
+                      required
+                      min={0}
+                      className="w-full border border-slate-300 rounded-lg px-2 text-center py-1.5 text-xs focus:outline-none focus:border-sky-500 bg-white"
+                      value={empFormLateDeduction}
+                      onChange={(e) => setEmpFormLateDeduction(Number(e.target.value))}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-1">หักขาดงาน (บาท / วัน)</label>
+                    <input 
+                      type="number"
+                      required
+                      min={0}
+                      className="w-full border border-slate-300 rounded-lg px-2 text-center py-1.5 text-xs focus:outline-none focus:border-sky-500 bg-white"
+                      value={empFormAbsentDeduction}
+                      onChange={(e) => setEmpFormAbsentDeduction(Number(e.target.value))}
+                    />
+                  </div>
+                </div>
+
+                {/* Scheduled Days Selector */}
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-2">ตารางทำงานประจำ (ติ๊กวันที่พนักงานต้องเข้าเพื่อคำนวณขาดงานอัตโนมัติ)</label>
+                  <div className="flex gap-2">
+                    {[1, 2, 3, 4, 5, 6, 0].map((day) => {
+                      const selected = empFormWorkDays.includes(day);
+                      return (
+                        <button
+                          type="button"
+                          key={day}
+                          className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition ${
+                            selected 
+                              ? "bg-slate-800 text-white shadow-xs" 
+                              : "bg-slate-100 text-slate-500 hover:bg-slate-200"
+                          }`}
+                          onClick={() => toggleDayInForm(day)}
+                        >
+                          {getThaiShortWeekday(day)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Submits buttons */}
+                <div className="flex gap-3 justify-end pt-4 border-t border-slate-100">
+                  <button
+                    type="button"
+                    className="border border-slate-300 hover:bg-slate-50 text-neutral-700 px-4 py-2 rounded-xl text-sm transition"
+                    onClick={() => setShowEditEmpModal(null)}
+                  >
+                    ยกเลิก
+                  </button>
+                  <button
+                    type="submit"
+                    className="bg-sky-600 hover:bg-sky-700 text-white px-5 py-2 rounded-xl text-sm font-bold shadow-xs transition"
+                  >
+                    บันทึกการแก้ไข
+                  </button>
+                </div>
+
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* ======================================= */}
+        {/* =    TAB 3: REPORTS & PAYROLL SUMMER   = */}
+        {/* ======================================= */}
+        {activeTab === "reports" && (
+          <div>
+            
+            {/* Control Panel: Year Month filtering + Exports */}
+            <div className="bg-white rounded-3xl p-6 border border-slate-200/80 shadow-xs mb-8">
+              <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                <div>
+                  <h2 className="text-md font-bold text-slate-900">สรุปรายงานบัญชีและเงินเดือนอัตโนมัติ</h2>
+                  <p className="text-xs text-slate-500">คำนวณเบี้ยประจำสะสม ค่าโอที หักสาย หรือหักขาดอัตโนมัติรายเดือนและส่งออก Excel</p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
+                  
+                  {/* Select month */}
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-slate-400 font-semibold uppercase">ประจำเดือน:</span>
+                    <select
+                      className="bg-slate-100 border-0 rounded-xl px-3 py-2 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-white"
+                      value={reportMonth}
+                      onChange={(e) => setReportMonth(Number(e.target.value))}
+                    >
+                      <option value={1}>มกราคม (Jan)</option>
+                      <option value={2}>กุมภาพันธ์ (Feb)</option>
+                      <option value={3}>มีนาคม (Mar)</option>
+                      <option value={4}>เมษายน (Apr)</option>
+                      <option value={5}>พฤษภาคม (May)</option>
+                      <option value={6}>มิถุนายน (June)</option>
+                      <option value={7}>กรกฎาคม (July)</option>
+                      <option value={8}>สิงหาคม (Aug)</option>
+                      <option value={9}>กันยายน (Sept)</option>
+                      <option value={10}>ตุลาคม (Oct)</option>
+                      <option value={11}>พฤศจิกายน (Nov)</option>
+                      <option value={12}>ธันวาคม (Dec)</option>
+                    </select>
+                  </div>
+
+                  {/* Select Year */}
+                  <div className="flex items-center gap-2">
+                    <select
+                      className="bg-slate-100 border-0 rounded-xl px-3 py-2 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-indigo-500 bg-white"
+                      value={reportYear}
+                      onChange={(e) => setReportYear(Number(e.target.value))}
+                    >
+                      <option value={2026}>พ.ศ. 2569 (2026)</option>
+                      <option value={2025}>พ.ศ. 2568 (2025)</option>
+                    </select>
+                  </div>
+
+                  {/* Excel Download button */}
+                  <button
+                    className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4.5 py-2 rounded-xl shadow-xs transition active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer ml-auto md:ml-0"
+                    onClick={triggerExcelExport}
+                  >
+                    <FileSpreadsheet className="w-4 h-4" />
+                    <span>ดาวน์โหลดไฟล์ Excel (CSV)</span>
+                  </button>
+
+                </div>
+              </div>
+
+              {/* Visual Mini Metrics Cards Panel */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mt-6 pt-6 border-t border-slate-100">
+                <div className="bg-slate-50 border border-slate-100 p-4 rounded-2xl">
+                  <span className="text-[10px] text-zinc-400 font-bold block mb-1 uppercase tracking-wider">งบสุทธิกำลังจ่าย (Total Payroll)</span>
+                  <span className="text-xl md:text-2xl font-bold text-slate-800">{summaryTotalSalaryBudget.toLocaleString()} <span className="text-xs font-medium">บาท</span></span>
+                </div>
+                <div className="bg-emerald-50/40 border border-indigo-100/50 p-4 rounded-2xl">
+                  <span className="text-[10px] text-emerald-500 font-bold block mb-1 uppercase tracking-wider">มูลค่าล่วงเวลาสะสม (Total OT Paid)</span>
+                  <span className="text-xl md:text-2xl font-bold text-emerald-750">{summaryTotalOtPay.toLocaleString()} <span className="text-xs font-medium">บาท</span></span>
+                </div>
+                <div className="bg-red-50/40 border border-red-100/50 p-4 rounded-2xl">
+                  <span className="text-[10px] text-red-500 font-bold block mb-1 uppercase tracking-wider">ค่าปรับหักมาสายรวม (Late Deductions)</span>
+                  <span className="text-xl md:text-2xl font-bold text-red-750">{summaryTotalFines.toLocaleString()} <span className="text-xs font-medium">บาท</span></span>
+                </div>
+                <div className="bg-amber-50/40 border border-amber-100/50 p-4 rounded-2xl">
+                  <span className="text-[10px] text-amber-500 font-bold block mb-1 uppercase tracking-wider">ชั่วโมงล่วงเวลาทั้งหมด (Accumulated OT)</span>
+                  <span className="text-xl md:text-2xl font-bold text-amber-700">{summaryTotalOTHours} <span className="text-xs font-medium">ชั่วโมง</span></span>
+                </div>
+              </div>
+            </div>
+
+            {/* Dashboard Primary Table */}
+            <div className="bg-white rounded-3xl border border-slate-200/80 shadow-xs overflow-hidden">
+              <div className="px-6 py-4 border-b border-slate-100 flex justify-between items-center bg-zinc-50/50">
+                <h3 className="font-bold text-slate-800 text-sm">ตารางรายละเอียดเงินได้ เงินหัก รายบุคคล</h3>
+                <span className="text-[10px] bg-slate-200 text-slate-600 px-3 py-1 rounded-full font-semibold">เรียลไทม์ (REALTIME UPDATE)</span>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs md:text-sm">
+                  <thead>
+                    <tr className="bg-slate-50/40 text-slate-400 font-bold border-b border-slate-100">
+                      <th className="p-4">พนักงาน</th>
+                      <th className="p-4">ประเภท</th>
+                      <th className="p-4 text-center">วันมาคุม / ต้องมา</th>
+                      <th className="p-4 text-center">สาย (ครั้ง)</th>
+                      <th className="p-4 text-center">โอที (ชม.)</th>
+                      <th className="p-4 text-right">รายจ่ายพื้นฐาน</th>
+                      <th className="p-4 text-right text-indigo-600">ค่าโอที</th>
+                      <th className="p-4 text-right text-red-500">เงินหักทั้งหมด</th>
+                      <th className="p-4 text-right">ยอดรับสุทธิ (Net)</th>
+                      <th className="p-4 text-center">ตารางย่อย / แก้ไข</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-neutral-700">
+                    {activeMonthPayroll.map((p) => {
+                      const emp = employees.find(e => e.id === p.employeeId);
+                      return (
+                        <tr key={p.employeeId} className="hover:bg-slate-50/30 transition-colors">
+                          <td className="p-4 font-bold text-slate-900 flex items-center gap-2">
+                            <div className="w-7 h-7 rounded-lg bg-zinc-100 text-zinc-700 flex items-center justify-center font-bold text-[10px]">
+                              {p.employeeName.substring(0, 1)}
+                            </div>
+                            <div className="flex flex-col">
+                              <span>{p.employeeName}</span>
+                              <span className="text-[10px] text-zinc-400 font-normal">{p.role}</span>
+                            </div>
+                          </td>
+                          <td className="p-4">
+                            <span className="px-2 py-0.5 rounded text-[10px] uppercase font-bold bg-zinc-100 text-zinc-600">
+                              {p.salaryType === "monthly" ? "รายเดือน" : "รายวัน"}
+                            </span>
+                          </td>
+                          <td className="p-4 text-center font-mono">
+                            <div className="flex flex-col items-center">
+                              <span>{p.presentDays} <span className="text-[10px] text-slate-400">/ {p.presentDays + p.absentDays} วัน</span></span>
+                              {(p.sickLeaveDays > 0 || p.personalLeaveDays > 0 || p.vacationLeaveDays > 0) && (
+                                <div className="text-[9px] text-slate-400 mt-0.5 flex gap-1 justify-center">
+                                  {p.sickLeaveDays > 0 && <span className="text-blue-600">ป่วย {p.sickLeaveDays}</span>}
+                                  {p.personalLeaveDays > 0 && <span className="text-indigo-600">กิจ {p.personalLeaveDays}</span>}
+                                  {p.vacationLeaveDays > 0 && <span className="text-teal-600">พักร้อน {p.vacationLeaveDays}</span>}
+                                </div>
+                              )}
+                            </div>
+                          </td>
+                          <td className="p-4 text-center font-mono text-zinc-500">
+                            {p.lateDays > 0 ? (
+                              <span className="text-red-500 font-bold">{p.lateDays} ครั้ง</span>
+                            ) : "0"}
+                          </td>
+                          <td className="p-4 text-center font-mono text-amber-700 font-bold">
+                            {p.otHours > 0 ? `${p.otHours} ชม.` : "-"}
+                          </td>
+                          <td className="p-4 text-right font-mono">
+                            {p.baseEarnings.toLocaleString()} บ.
+                          </td>
+                          <td className="p-4 text-right text-indigo-600 font-mono font-bold">
+                            {p.otEarnings > 0 ? `+${p.otEarnings.toLocaleString()}` : "0"} บ.
+                          </td>
+                          <td className="p-4 text-right text-red-500 font-mono">
+                            {p.totalDeductions > 0 ? `-${p.totalDeductions.toLocaleString()}` : "0"} บ.
+                          </td>
+                          <td className="p-4 text-right font-bold font-mono text-slate-800 text-md">
+                            {p.netSalary.toLocaleString()} บ.
+                          </td>
+                          <td className="p-4 text-center">
+                            <button
+                              className="text-xs bg-slate-900 hover:bg-slate-800 text-white font-semibold py-1.5 px-3 rounded-lg transition inline-flex items-center gap-1 cursor-pointer"
+                              onClick={() => handleOpenLogEditor(p.employeeId)}
+                            >
+                              <Calendar className="w-3.5 h-3.5" />
+                              <span>ดูสรุปวันลงงาน</span>
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+        {/* LOG CALENDAR LOG EDITOR DRAWER / VIEW POPUP */}
+        {showLogEditorEmpId && (() => {
+          const emp = employees.find(e => e.id === showLogEditorEmpId)!;
+          const payroll = activeMonthPayroll.find(p => p.employeeId === showLogEditorEmpId)!;
+          const monthTextThai = [
+            "มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",
+            "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม"
+          ][reportMonth - 1];
+
+          // Generate list of days in reportMonth of reportYear
+          const getDaysInMonth = (year: number, month: number) => {
+            return new Date(year, month, 0).getDate();
+          };
+          const totalDays = getDaysInMonth(reportYear, reportMonth);
+          const monthStr = reportMonth.toString().padStart(2, "0");
+
+          return (
+            <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-40 p-4">
+              <div className="bg-white rounded-3xl max-w-4xl w-full p-6 shadow-2xl border border-slate-100 flex flex-col max-h-[90vh] overflow-hidden animate-scaleUp text-left">
+                
+                {/* Drawer Header */}
+                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center pb-4 border-b border-slate-100 mb-4 gap-4 flex-shrink-0">
+                  <div className="flex items-center gap-3">
+                    <div className={`w-10 h-10 rounded-xl text-white font-bold flex items-center justify-center ${emp.avatarColor}`}>
+                      {emp.name.substring(0, 2)}
+                    </div>
+                    <div>
+                      <h3 className="font-bold text-sm md:text-md text-slate-900">ข้อมูลและเวลาทำงานส่วนบุคคล: {emp.name}</h3>
+                      <p className="text-[11px] text-slate-500">
+                        {emp.role} | สิทธิ์และข้อมูลเฉพาะตัวผู้ถือ PIN หรือผู้จัดการเท่านั้น
+                      </p>
+                    </div>
+                  </div>
+                  
+                  {/* Month Selector in Modal Header */}
+                  <div className="flex items-center gap-2 self-stretch sm:self-auto justify-between sm:justify-start">
+                    <div className="flex gap-1.5">
+                      <select
+                        value={reportMonth}
+                        onChange={(e) => setReportMonth(Number(e.target.value))}
+                        className="bg-slate-100 border border-slate-200 rounded-xl px-2 py-1.5 text-xs font-semibold text-slate-700 focus:outline-none focus:border-indigo-600 cursor-pointer"
+                      >
+                        {Array.from({ length: 12 }).map((_, i) => (
+                          <option key={i + 1} value={i + 1}>
+                            {[
+                              "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",
+                              "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."
+                            ][i]}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={reportYear}
+                        onChange={(e) => setReportYear(Number(e.target.value))}
+                        className="bg-slate-100 border border-slate-200 rounded-xl px-2 py-1.5 text-xs font-semibold text-slate-700 focus:outline-none focus:border-indigo-600 cursor-pointer"
+                      >
+                        {[reportYear - 1, reportYear, reportYear + 1].map((y) => (
+                          <option key={y} value={y}>
+                            พ.ศ. {y + 543}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    
+                    <button 
+                      className="bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg p-1.5 px-3 text-xs font-bold transition cursor-pointer"
+                      onClick={() => setShowLogEditorEmpId(null)}
+                    >
+                      ปิด (Close)
+                    </button>
+                  </div>
+                </div>
+
+                {/* Tab switcher inside Drawer */}
+                <div className="flex border-b border-slate-100 mb-4 flex-shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setEmpModalTab("dashboard")}
+                    className={`flex-1 sm:flex-initial py-2.5 px-4 text-xs sm:text-sm font-bold border-b-2 transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                      empModalTab === "dashboard"
+                        ? "border-indigo-600 text-indigo-600"
+                        : "border-transparent text-slate-500 hover:text-slate-800"
+                    }`}
+                  >
+                    <FileSpreadsheet className="w-4 h-4" />
+                    <span>สรุปเงินเดือน & วันลา (My Dashboard)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEmpModalTab("calendar")}
+                    className={`flex-1 sm:flex-initial py-2.5 px-4 text-xs sm:text-sm font-bold border-b-2 transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                      empModalTab === "calendar"
+                        ? "border-indigo-600 text-indigo-600"
+                        : "border-transparent text-slate-500 hover:text-slate-800"
+                    }`}
+                  >
+                    <Calendar className="w-4 h-4" />
+                    <span>เวลาทำงานรายวัน (${monthTextThai})</span>
+                  </button>
+                </div>
+
+                {/* Modal Body Scroll Container */}
+                <div className="flex-grow overflow-y-auto pr-1 space-y-4">
+                  
+                  {empModalTab === "dashboard" ? (
+                    <div className="space-y-5 animate-fadeIn">
+                      
+                      {/* Bento-style stats cards */}
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                        <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/40 text-left">
+                          <span className="text-[10px] uppercase font-bold text-slate-400 block mb-1">ฐานค่าจ้างหลัก</span>
+                          <span className="text-md font-bold text-slate-950 font-mono">
+                            {payroll.baseSalary.toLocaleString()} บาท
+                          </span>
+                          <span className="text-[10px] text-slate-500 block mt-0.5">
+                            ต่อ{payroll.salaryType === "monthly" ? "เดือน" : "วัน (รายวัน)"}
+                          </span>
+                        </div>
+                        
+                        <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/40 text-left">
+                          <span className="text-[10px] uppercase font-bold text-slate-400 block mb-1">วันทำงานจริงเดือนนี้</span>
+                          <span className="text-md font-bold text-slate-950 font-mono">
+                            {payroll.presentDays} วัน
+                          </span>
+                          <span className="text-[10px] text-amber-600 block mt-0.5">
+                            มาสาย {payroll.lateDays} ครั้ง ({payroll.totalLateMinutes} นาที)
+                          </span>
+                        </div>
+
+                        <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/40 text-left">
+                          <span className="text-[10px] uppercase font-bold text-slate-400 block mb-1">ค่าโอทีสะสม (OT)</span>
+                          <span className="text-md font-bold text-indigo-600 font-mono">
+                            {payroll.otEarnings.toLocaleString()} บาท
+                          </span>
+                          <span className="text-[10px] text-indigo-500 block mt-0.5">
+                            สะสม {payroll.otHours} ชั่วโมง
+                          </span>
+                        </div>
+
+                        <div className="bg-emerald-50 rounded-2xl p-4 border border-emerald-100/50 text-left">
+                          <span className="text-[10px] uppercase font-bold text-emerald-700/80 block mb-1">ยอดรับสุทธิโดยประมาณ</span>
+                          <span className="text-md font-black text-emerald-700 font-mono">
+                            {payroll.netSalary.toLocaleString()} บาท
+                          </span>
+                          <span className="text-[10px] text-emerald-600 block mt-0.5">
+                            สะสม ${monthTextThai}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Detailed Breakdown Section */}
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                        
+                        {/* Payroll Breakdown Card */}
+                        <div className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-xs text-left">
+                          <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-3.5 pb-2 border-b border-slate-100 flex items-center gap-1.5">
+                            <FileSpreadsheet className="w-4 h-4 text-slate-400" />
+                            <span>รายละเอียดคำนวณรายได้พนักงาน</span>
+                          </h4>
+                          
+                          <div className="space-y-2.5 text-xs">
+                            <div className="flex justify-between items-center py-1 border-b border-dashed border-slate-150">
+                              <span className="text-slate-500">รูปแบบการจ้างงาน:</span>
+                              <span className="font-bold text-slate-800">{payroll.salaryType === "monthly" ? "รายเดือนประจำ" : "รายวันตามชั่วโมง"}</span>
+                            </div>
+                            <div className="flex justify-between items-center py-1 border-b border-dashed border-slate-150">
+                              <span className="text-slate-500">รายได้หลักประจำงวดสะสม:</span>
+                              <span className="font-bold text-slate-800 font-mono">{payroll.baseEarnings.toLocaleString()} บาท</span>
+                            </div>
+                            {settings.enableOT && (
+                              <div className="flex justify-between items-center py-1 border-b border-dashed border-slate-150">
+                                <span className="text-indigo-600">ค่าล่วงเวลาสะสม (OT Rate: {emp.otRatePerHour}฿/ชม.):</span>
+                                <span className="font-bold text-indigo-600 font-mono">+{payroll.otEarnings.toLocaleString()} บาท</span>
+                              </div>
+                            )}
+                            {settings.enableLateDeduction && payroll.lateDeduction > 0 && (
+                              <div className="flex justify-between items-center py-1 border-b border-dashed border-slate-150">
+                                <span className="text-amber-600">ค่าปรับเข้างานสายสะสม (หักรายนาที):</span>
+                                <span className="font-bold text-amber-600 font-mono">-{payroll.lateDeduction.toLocaleString()} บาท</span>
+                              </div>
+                            )}
+                            {payroll.absentDeduction > 0 && (
+                              <div className="flex justify-between items-center py-1 border-b border-dashed border-slate-150">
+                                <span className="text-red-650 font-semibold">หักขาดงานสะสม (ไม่พบเวลาบันทึก):</span>
+                                <span className="font-bold text-red-650 font-mono">-{payroll.absentDeduction.toLocaleString()} บาท</span>
+                              </div>
+                            )}
+                            <div className="flex justify-between items-center pt-2.5 text-sm">
+                              <span className="font-bold text-slate-800">รายได้รวมสุทธิ (Net Pay):</span>
+                              <span className="font-black text-emerald-600 font-mono">{payroll.netSalary.toLocaleString()} บาท</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Leave & Tenure Balance Card */}
+                        <div className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-xs text-left space-y-5">
+                          <div>
+                            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-3 pb-2 border-b border-slate-100 flex items-center gap-1.5">
+                              <Calendar className="w-4 h-4 text-slate-400" />
+                              <span>สิทธิ์และโควตาวันลาที่ใช้ไป (โควตาเต็มปี)</span>
+                            </h4>
+                            
+                            <div className="space-y-3">
+                              {/* Sick Leave */}
+                              <div>
+                                <div className="flex justify-between text-[11px] mb-1">
+                                  <span className="text-slate-500 font-medium">🤒 ลาป่วย (Sick Leave)</span>
+                                  <span className="font-bold text-slate-700">{payroll.sickLeaveDays} / {emp.sickLeaveQuota} วัน</span>
+                                </div>
+                                <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
+                                  <div 
+                                    className="bg-blue-500 h-full rounded-full transition-all duration-500"
+                                    style={{ width: `${Math.min(100, (payroll.sickLeaveDays / Math.max(1, emp.sickLeaveQuota)) * 100)}%` }}
+                                  ></div>
+                                </div>
+                              </div>
+
+                              {/* Personal Leave */}
+                              <div>
+                                <div className="flex justify-between text-[11px] mb-1">
+                                  <span className="text-slate-500 font-medium">💼 ลากิจ (Personal Leave)</span>
+                                  <span className="font-bold text-slate-700">{payroll.personalLeaveDays} / {emp.personalLeaveQuota} วัน</span>
+                                </div>
+                                <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
+                                  <div 
+                                    className="bg-indigo-500 h-full rounded-full transition-all duration-500"
+                                    style={{ width: `${Math.min(100, (payroll.personalLeaveDays / Math.max(1, emp.personalLeaveQuota)) * 100)}%` }}
+                                  ></div>
+                                </div>
+                              </div>
+
+                              {/* Vacation Leave */}
+                              <div>
+                                <div className="flex justify-between text-[11px] mb-1">
+                                  <span className="text-slate-500 font-medium">🌴 ลาพักร้อน (Vacation Leave)</span>
+                                  <span className="font-bold text-slate-700">{payroll.vacationLeaveDays} / {emp.vacationLeaveQuota} วัน</span>
+                                </div>
+                                <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
+                                  <div 
+                                    className="bg-teal-500 h-full rounded-full transition-all duration-500"
+                                    style={{ width: `${Math.min(100, (payroll.vacationLeaveDays / Math.max(1, emp.vacationLeaveQuota)) * 100)}%` }}
+                                  ></div>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Tenure Card info */}
+                          <div className="bg-slate-50/50 rounded-xl p-3 border border-slate-100 text-xs">
+                            <div className="flex justify-between items-center">
+                              <span className="text-slate-500 font-medium">📅 อายุการทำงานสะสม:</span>
+                              <span className="font-bold text-slate-800">{calculateTenure(emp.startDate || "").text}</span>
+                            </div>
+                            <div className="flex justify-between items-center mt-1">
+                              <span className="text-slate-500 font-medium">📍 วันเริ่มงานจริง:</span>
+                              <span className="font-mono text-slate-700">{emp.startDate}</span>
+                            </div>
+                          </div>
+                        </div>
+
+                      </div>
+
+                      {/* Standard Work Schedule Details */}
+                      <div className="bg-slate-50 border border-slate-200/50 rounded-2xl p-4.5 text-left">
+                        <h4 className="text-xs font-bold text-slate-800 mb-2.5 flex items-center gap-1.5">
+                          <Clock className="w-4 h-4 text-slate-500" />
+                          <span>ตารางเข้างานมาตรฐานและข้อตกลง</span>
+                        </h4>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs text-slate-600">
+                          <div>
+                            <span className="text-slate-400 block text-[10px] uppercase font-bold">ตารางวันทำงานประจำสัปดาห์</span>
+                            <span className="font-medium text-slate-800">
+                              {emp.workDays.length === 7 ? "ทำทุกวัน" : emp.workDays.map(d => getThaiShortWeekday(d)).join(", ")}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-slate-400 block text-[10px] uppercase font-bold">เวลาเข้า-ออกงานมาตรฐาน</span>
+                            <span className="font-medium text-slate-800">{settings.standardClockIn} น. - {settings.standardClockOut} น.</span>
+                          </div>
+                          <div>
+                            <span className="text-slate-400 block text-[10px] uppercase font-bold">โอทีมาตรฐาน (ล่วงเวลา)</span>
+                            <span className="font-medium text-slate-800">
+                              {settings.enableOT ? `อนุญาตคิด OT (${emp.otRatePerHour} บาท/ชม.)` : "ไม่เปิดใช้งาน OT"}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                    </div>
+                  ) : (
+                    <div className="space-y-4 animate-fadeIn">
+                      
+                      <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-100 text-xs text-slate-500 leading-relaxed flex items-center gap-2 text-left">
+                        <HelpCircle className="w-4 h-4 text-slate-500 flex-shrink-0" />
+                        <span><b>คำแนะนำสำหรับผู้จัดการ/พนักงาน:</b> ระบบจะแสดงปฏิทินของทุกวัน หากวันใดตรงกับตารางเข้างานของพนักงานแต่ไม่มีประวัติลงเวลาระบบจะ มาร์กเป็น "ขาดงาน (Absent)" คุณสามารถกด <b>"แก้ไขเวลาทำงาน"</b> ด้านข้างของแต่ละวันเพื่อเปิดประวัติ เขียนทับ เพิ่ม/ลบเวลาเข้า-ออก หรือแก้ไขรายได้/รายหักได้ด้วยมือ</span>
+                      </div>
+
+                      {/* List of Dates */}
+                      <div className="border border-slate-200/60 rounded-2xl overflow-hidden divide-y divide-slate-100 shadow-xs text-left">
+                        {Array.from({ length: totalDays }).map((_, index) => {
+                          const dayVal = index + 1;
+                          const dateStr = `${reportYear}-${monthStr}-${dayVal.toString().padStart(2, "0")}`;
+                          const dayOfWeek = new Date(dateStr).getDay();
+                          const isScheduled = emp.workDays.includes(dayOfWeek);
+                          
+                          // Look for record
+                          const record = attendance.find(a => a.employeeId === emp.id && a.date === dateStr);
+                          
+                          let displayStatus: string = "";
+                          let displayBadgeColor: string = "";
+
+                          if (record) {
+                            if (record.status === "present") {
+                              displayStatus = "✅ มาทำงานปกติ (On-Time)";
+                              displayBadgeColor = "text-emerald-700 bg-emerald-50 border border-indigo-150";
+                            } else if (record.status === "late") {
+                              displayStatus = `⚠️ มาทำงานสาย (${record.lateMinutes} นาที)`;
+                              displayBadgeColor = "text-amber-700 bg-amber-50 border border-amber-150";
+                            } else if (record.status === "absent") {
+                              displayStatus = "❌ ขาดงาน (Absent)";
+                              displayBadgeColor = "text-red-700 bg-red-50 border border-red-150 font-semibold";
+                            } else if (record.status === "rest_day") {
+                              displayStatus = "🏠 วันหยุดทำงาน (Rest Day)";
+                              displayBadgeColor = "text-zinc-500 bg-zinc-100";
+                            } else if (record.status === "sick_leave") {
+                              displayStatus = "🤒 ลาป่วย (Sick Leave)";
+                              displayBadgeColor = "text-blue-700 bg-blue-50 border border-blue-150 font-semibold";
+                            } else if (record.status === "personal_leave") {
+                              displayStatus = "💼 ลากิจ (Personal Leave)";
+                              displayBadgeColor = "text-indigo-700 bg-indigo-50 border border-indigo-150 font-semibold";
+                            } else if (record.status === "vacation_leave") {
+                              displayStatus = "🌴 ลาพักร้อน (Vacation Leave)";
+                              displayBadgeColor = "text-teal-700 bg-teal-50 border border-teal-150 font-semibold";
+                            }
+                          } else {
+                            // Not recorded in database
+                            if (isScheduled) {
+                              displayStatus = "❌ ขาดงาน (ระบบมาร์กสุทธิอัตโนมัติ)";
+                              displayBadgeColor = "text-red-650 bg-red-50/20 text-slate-400";
+                            } else {
+                              displayStatus = "🏠 วันพักร้อนประจำสัปดาห์";
+                              displayBadgeColor = "text-slate-300 bg-slate-50/30";
+                            }
+                          }
+
+                          return (
+                            <div key={dayVal} className="p-3.5 flex flex-col md:flex-row justify-between items-start md:items-center gap-3 hover:bg-slate-50/40 transition">
+                              <div className="text-xs">
+                                <span className="font-bold text-slate-900 block md:inline-block md:w-32">
+                                  วันที่ {dayVal} {monthTextThai} ({getThaiShortWeekday(dayOfWeek)})
+                                </span>
+                                <span className={`inline-block px-2 py-0.5 rounded text-[10px] ${displayBadgeColor} md:ml-2`}>
+                                  {displayStatus}
+                                </span>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-4 text-xs font-mono">
+                                {record && (
+                                  <>
+                                    <div>
+                                      <span className="text-slate-400">เข้า:</span> <b className="text-zinc-800">{record.clockIn ? record.clockIn.substring(0, 5) : "--:--"} น.</b>
+                                    </div>
+                                    <div>
+                                      <span className="text-slate-400 font-semibold">ออก:</span> <b className="text-zinc-800">{record.clockOut ? record.clockOut.substring(0, 5) : "--:--"} น.</b>
+                                    </div>
+                                    {record.otMinutes > 0 && (
+                                      <div className="text-indigo-600">
+                                        <span>โอที:</span> <b>{Math.floor(record.otMinutes / 60)} ชม. {record.otMinutes % 60} น.</b>
+                                      </div>
+                                    )}
+                                    {record.deductions > 0 && (
+                                      <div className="text-red-600 font-semibold">
+                                        <span>หักเงิน:</span> <b>-{record.deductions} บาท</b>
+                                      </div>
+                                    )}
+                                  </>
+                                )}
+
+                                {isAdminMode && (
+                                  <button
+                                    className="bg-white border border-slate-200/80 hover:border-slate-300 text-slate-700 font-semibold text-[11px] px-2.5 py-1 rounded transition cursor-pointer"
+                                    onClick={() => handleSelectDayToEdit(dateStr, emp.id)}
+                                  >
+                                    แก้ไขเวลาทำงาน
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                    </div>
+                  )}
+
+                </div>
+
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* LOG DAY MANUAL CORRECTOR DIALOG POPUP */}
+        {manualRecordEdit && (() => {
+          const emp = employees.find(e => e.id === manualRecordEdit.employeeId)!;
+          return (
+            <div className="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+              <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 relative animate-scaleUp">
+                <div className="absolute top-0 inset-x-0 h-1.5 bg-slate-800"></div>
+
+                <div className="flex justify-between items-center mb-3">
+                  <h3 className="font-bold text-slate-900 text-sm">การแก้ไขเวลาลงงานพิเศษ (Manual correction)</h3>
+                  <button onClick={() => setManualRecordEdit(null)} className="text-slate-400 hover:text-slate-600">
+                    <X className="w-5 h-5 animate-pulse" />
+                  </button>
+                </div>
+
+                <p className="text-xs text-slate-500 mb-4">
+                  แก้ไขข้อมูลของ <b>{emp.name.split(" ")[0]}</b> ประจำวันที่ <b>{manualRecordEdit.date}</b>
+                </p>
+
+                <div className="space-y-4 text-xs">
+                  
+                  {/* Status Selection */}
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">ปรับสถานะการทำงาน</label>
+                    <select
+                      className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-slate-800 bg-white"
+                      value={manualRecordEdit.status}
+                      onChange={(e) => setManualRecordEdit(prev => {
+                        const status = e.target.value as AttendanceRecord["status"];
+                        return {
+                          ...prev!,
+                          status,
+                          // clear times if absent, rest day, or leave anyway
+                          clockIn: status === "absent" || status === "rest_day" || status === "sick_leave" || status === "personal_leave" || status === "vacation_leave" ? null : (prev!.clockIn || "08:30"),
+                          clockOut: status === "absent" || status === "rest_day" || status === "sick_leave" || status === "personal_leave" || status === "vacation_leave" ? null : (prev!.clockOut || "17:30")
+                        };
+                      })}
+                    >
+                      <option value="present">ปกติมาตรงเวลา (Present)</option>
+                      <option value="late">มาเข้าสาย (Late)</option>
+                      <option value="absent">ขาดงาน / ไม่ได้ลงเวลางาน (Absent / No entry)</option>
+                      <option value="rest_day">วันหยุด ไม่คิดค่าจ้าง (Rest Day)</option>
+                      <option value="sick_leave">ลาป่วย (Sick Leave)</option>
+                      <option value="personal_leave">ลากิจ (Personal Leave)</option>
+                      <option value="vacation_leave">ลาพักร้อน (Vacation Leave)</option>
+                    </select>
+                  </div>
+
+                  {/* Manual Clock-in & out override */}
+                  {manualRecordEdit.status !== "absent" && 
+                   manualRecordEdit.status !== "rest_day" && 
+                   manualRecordEdit.status !== "sick_leave" && 
+                   manualRecordEdit.status !== "personal_leave" && 
+                   manualRecordEdit.status !== "vacation_leave" && (
+                    <div className="grid grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">เวลาเข้างาน (HH:MM)</label>
+                        <input
+                          type="text"
+                          placeholder="เช่น 08:30"
+                          className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-slate-800 text-center font-mono"
+                          value={manualRecordEdit.clockIn || ""}
+                          onChange={(e) => setManualRecordEdit(prev => ({ ...prev!, clockIn: e.target.value }))}
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 mb-1">เวลาออกงาน (HH:MM)</label>
+                        <input
+                          type="text"
+                          placeholder="เช่น 17:30"
+                          className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-slate-800 text-center font-mono"
+                          value={manualRecordEdit.clockOut || ""}
+                          onChange={(e) => setManualRecordEdit(prev => ({ ...prev!, clockOut: e.target.value }))}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Manual notes */}
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">หมายเหตุของรายการ (Notes)</label>
+                    <input
+                      type="text"
+                      placeholder="เช่น อนุมัติย้อนหลัง, ลาป่วยมีใบรับรอง, ยกเว้นเงินหัก"
+                      className="w-full border border-slate-300 rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-slate-800"
+                      value={manualRecordEdit.notes || ""}
+                      onChange={(e) => setManualRecordEdit(prev => ({ ...prev!, notes: e.target.value }))}
+                    />
+                  </div>
+
+                  {/* Quick bypass warning */}
+                  <div className="bg-yellow-50 text-[10px] text-yellow-700 p-3 rounded-lg border border-yellow-250 leading-relaxed">
+                    🚨 <b>คำเตือน:</b> การเขียนทับแบบจำลองแมนนวลจะข้ามการลงเวลาผ่านแผง PIN ชั่วคราว และปรับยอดเวลา สรุปรายเดือนทันทีเพื่อความรวดเร็วในการจัดพิมพ์สรุปผล
+                  </div>
+
+                  {/* Submission triggers */}
+                  <div className="flex gap-2 pt-2">
+                    <button
+                      className="flex-1 border border-slate-300 hover:bg-slate-50 px-4 py-2 rounded-xl text-slate-600"
+                      onClick={() => setManualRecordEdit(null)}
+                    >
+                      ปิด / ยกเลิก
+                    </button>
+                    <button
+                      className="flex-1 bg-slate-900 hover:bg-slate-800 text-white font-bold py-2 rounded-xl"
+                      onClick={handleSaveManualRecord}
+                    >
+                      บันทึกประวัติแก้แมนนวล
+                    </button>
+                  </div>
+
+                </div>
+
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* ======================================= */}
+        {/* =        TAB 4: CONFIG SETTINGS       = */}
+        {/* ======================================= */}
+        {/* ======================================= */}
+        {/* =        TAB 4: CONFIG SETTINGS       = */}
+        {/* ======================================= */}
+        {activeTab === "settings" && (
+          <div className="max-w-4xl mx-auto space-y-6">
+            
+            {/* รหัสเชื่อมต่อร้านสำหรับพนักงาน */}
+            <div className="bg-indigo-50 border border-indigo-100 rounded-3xl p-6 shadow-xs relative overflow-hidden text-left">
+              <div className="absolute right-0 top-0 translate-x-4 -translate-y-4 w-32 h-32 bg-indigo-100 rounded-full opacity-30 select-none pointer-events-none"></div>
+              <h2 className="text-md font-bold text-indigo-950 mb-1 flex items-center gap-2">
+                <Navigation className="w-5 h-5 text-indigo-600" />
+                <span>รหัสเชื่อมต่อร้านสำหรับให้พนักงานสแตมป์งานบนมือถือตนเอง</span>
+              </h2>
+              <p className="text-xs text-indigo-700/80 mb-5">
+                ส่งรหัสร้านค้านี้ให้พนักงานของคุณกรอกในหน้าจอสำหรับพนักงาน (มือถือส่วนตัว) เพื่อเชื่อมต่อเครื่องกับระบบร้านค้านี้โดยตรง พนักงานจะสามารถลงเวลาทำงานได้สะดวก แต่ไม่สามารถดูหรือแก้ไขข้อมูลเงินเดือนและพนักงานของผู้อื่นได้
+              </p>
+              
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                <div className="flex-1 bg-white border border-indigo-200 rounded-2xl px-4 py-3 font-mono text-xs text-slate-800 flex items-center justify-between shadow-xs">
+                  <span className="font-semibold select-all">{user?.uid || "กำลังโหลด..."}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (user?.uid) {
+                        navigator.clipboard.writeText(user.uid);
+                        setCopiedShopId(true);
+                        setTimeout(() => setCopiedShopId(false), 2000);
+                      }
+                    }}
+                    className="text-xs font-bold text-indigo-600 hover:text-indigo-800 transition cursor-pointer flex items-center gap-1 shrink-0 ml-4 px-2 py-1 rounded hover:bg-indigo-50"
+                  >
+                    <span>{copiedShopId ? "คัดลอกแล้ว! ✅" : "คัดลอกรหัส"}</span>
+                  </button>
+                </div>
+                <div className="text-[11px] text-slate-500 max-w-xs self-center">
+                  * เพียงแชร์ลิ้งก์แอปพลิเคชันนี้ และให้พนักงานกรอกรหัสร้านค้าด้านบนเพียงครั้งเดียว
+                </div>
+              </div>
+            </div>
+
+            {/* Standard Times settings */}
+            <div className="bg-white rounded-3xl p-6 border border-slate-200/80 shadow-xs">
+              
+              <h2 className="text-md font-bold text-slate-900 mb-1">ตั้งค่าเบื้องต้นของพนักงานและร้านค้า</h2>
+              <p className="text-xs text-slate-500 mb-6">ตั้งเวลาเข้างาน ตารางพักเบรคมาตรฐานของร้าน เพื่อคำนวณเบี้ยประความถูกต้องของสุทธิโอที</p>
+              
+              <div className="space-y-4">
+                {/* Store name */}
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">ชื่อร้านค้า / องค์กรที่แสดง</label>
+                  <input 
+                    type="text" 
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-slate-800"
+                    value={settings.storeName}
+                    onChange={(e) => setSettings(prev => ({ ...prev, storeName: e.target.value }))}
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">เวลาเริ่มงานมาตรฐาน (Clock-In Target)</label>
+                    <input 
+                    type="time" 
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-slate-800"
+                    value={settings.workStartTime}
+                    onChange={(e) => setSettings(prev => ({ ...prev, workStartTime: e.target.value }))}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">เวลาเลิกงานมาตรฐาน (Clock-Out Target)</label>
+                  <input 
+                    type="time" 
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-slate-800"
+                    value={settings.workEndTime}
+                    onChange={(e) => setSettings(prev => ({ ...prev, workEndTime: e.target.value }))}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">เริ่มพักเบรคกลางวัน</label>
+                  <input 
+                    type="time" 
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-slate-800 animate-slideDown"
+                    value={settings.breakStartTime}
+                    onChange={(e) => setSettings(prev => ({ ...prev, breakStartTime: e.target.value }))}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">หมดเวลาพักเบรค</label>
+                  <input 
+                    type="time" 
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-slate-800 animate-slideDown"
+                    value={settings.breakEndTime}
+                    onChange={(e) => setSettings(prev => ({ ...prev, breakEndTime: e.target.value }))}
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">ผ่อนผันสาย (นาทีเข้าสายยืดหยุ่น)</label>
+                  <input 
+                    type="number"
+                    min={0}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:border-slate-800"
+                    value={settings.gracePeriodMinutes}
+                    onChange={(e) => setSettings(prev => ({ ...prev, gracePeriodMinutes: Number(e.target.value) }))}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4 border-t border-slate-100">
+                <div className="flex items-center justify-between bg-slate-50 p-3 rounded-2xl border border-slate-200/50">
+                  <div>
+                    <span className="font-bold text-xs text-slate-800 block">หักเงินกรณีเข้างานสาย</span>
+                    <span className="text-[10px] text-slate-400">ถ้าเปิดระบบจะหักเงินสะสมเมื่อสาย</span>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input 
+                      type="checkbox" 
+                      checked={settings.enableLateDeduction !== false} 
+                      className="sr-only peer"
+                      onChange={(e) => setSettings(prev => ({ ...prev, enableLateDeduction: e.target.checked }))}
+                    />
+                    <div className="w-10 h-5.5 bg-zinc-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-4.5 after:w-4.5 after:transition-all peer-checked:bg-indigo-600"></div>
+                  </label>
+                </div>
+
+                <div className="flex items-center justify-between bg-slate-50 p-3 rounded-2xl border border-slate-200/50">
+                  <div>
+                    <span className="font-bold text-xs text-slate-800 block">เปิดใช้งานคำนวณโอที (OT)</span>
+                    <span className="text-[10px] text-slate-400">ถ้าปิดระบบจะไม่มีการคิดและแสดงชั่วโมงโอที</span>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input 
+                      type="checkbox" 
+                      checked={settings.enableOT !== false} 
+                      className="sr-only peer"
+                      onChange={(e) => setSettings(prev => ({ ...prev, enableOT: e.target.checked }))}
+                    />
+                    <div className="w-10 h-5.5 bg-zinc-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-4.5 after:w-4.5 after:transition-all peer-checked:bg-indigo-600"></div>
+                  </label>
+                </div>
+              </div>
+
+              {/* Leave Deductions Configuration */}
+              <div className="pt-4 mt-4 border-t border-slate-100">
+                <span className="text-xs font-bold text-slate-800 block mb-2.5">ตั้งค่าการหักเงินจากการลางาน (Leave Deduction Settings)</span>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  
+                  <div className="flex items-center justify-between bg-slate-50 p-3 rounded-2xl border border-slate-200/50">
+                    <div>
+                      <span className="font-bold text-xs text-slate-800 block">หักเงินลาป่วย</span>
+                      <span className="text-[10px] text-slate-400">หักเงินเมื่อพนักงานลาป่วย (ปกติไม่หัก)</span>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                      <input 
+                        type="checkbox" 
+                        checked={!!settings.deductSickLeave} 
+                        className="sr-only peer"
+                        onChange={(e) => setSettings(prev => ({ ...prev, deductSickLeave: e.target.checked }))}
+                      />
+                      <div className="w-10 h-5.5 bg-zinc-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-4.5 after:w-4.5 after:transition-all peer-checked:bg-indigo-600"></div>
+                    </label>
+                  </div>
+
+                  <div className="flex items-center justify-between bg-slate-50 p-3 rounded-2xl border border-slate-200/50">
+                    <div>
+                      <span className="font-bold text-xs text-slate-800 block">หักเงินลากิจ</span>
+                      <span className="text-[10px] text-slate-400">หักเงินเมื่อพนักงานลากิจ (ปกติหัก)</span>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                      <input 
+                        type="checkbox" 
+                        checked={settings.deductPersonalLeave !== false} 
+                        className="sr-only peer"
+                        onChange={(e) => setSettings(prev => ({ ...prev, deductPersonalLeave: e.target.checked }))}
+                      />
+                      <div className="w-10 h-5.5 bg-zinc-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-4.5 after:w-4.5 after:transition-all peer-checked:bg-indigo-600"></div>
+                    </label>
+                  </div>
+
+                  <div className="flex items-center justify-between bg-slate-50 p-3 rounded-2xl border border-slate-200/50">
+                    <div>
+                      <span className="font-bold text-xs text-slate-800 block">หักเงินลาพักร้อน</span>
+                      <span className="text-[10px] text-slate-400">หักเงินเมื่อพนักงานลาพักร้อน (ปกติไม่หัก)</span>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                      <input 
+                        type="checkbox" 
+                        checked={!!settings.deductVacationLeave} 
+                        className="sr-only peer"
+                        onChange={(e) => setSettings(prev => ({ ...prev, deductVacationLeave: e.target.checked }))}
+                      />
+                      <div className="w-10 h-5.5 bg-zinc-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-4.5 after:w-4.5 after:transition-all peer-checked:bg-indigo-600"></div>
+                    </label>
+                  </div>
+
+                </div>
+              </div>
+
+              <div className="bg-slate-50 rounded-2xl p-4 border border-slate-100 text-[11px] leading-relaxed text-slate-500 space-y-1 mt-4">
+                <p>💡 <b>หลักธรรมของการจัดการเวลาทำงาน:</b></p>
+                <p>• ช่วงเวลาพักเบรคมาตรฐาน (วันละ 60 นาที) จะถูกนำมาลบออกจากเวลางานสุทธิตอนพนักงานกด Clock-out อัตโนมัติ เพื่อให้ได้ผลลัพธ์เป็นชั่วโมงสุทธิทำงานหลัก 8 ชั่วโมง</p>
+                <p>• ช่องผ่อนผันสาย: หากท่านตั้งไว้ 5 นาที พนักงานจะเข้างานเวลา 08:35 น. ได้โดยระบบถือว่า <b>"ตรงเวลา"</b> แต่หากเป็น 08:36 น. ระบบจะคิดฐานวินาทีสายสะสม 6 นาทีและลงหักเงินทันที</p>
+              </div>
+
+            </div>
+
+          </div>
+
+          {/* GPS Geolocation Restriction Card */}
+          <div className="bg-white rounded-3xl p-6 border border-slate-200/80 shadow-xs">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-4 mb-4">
+              <div>
+                <h2 className="text-md font-bold text-slate-900 flex items-center gap-1.5">
+                  <MapPin className="w-5 h-5 text-indigo-600" />
+                  <span>ระบบจำกัดพื้นที่ลงเวลางานด้วย GPS (Geolocation Restriction)</span>
+                </h2>
+                <p className="text-xs text-slate-500 mt-1">ป้องกันพนักงานกดสแตมป์เข้างานจากที่บ้าน จำกัดระยะการลงเวลาทำงานให้อยู่ใกล้ร้านค้าเท่านั้น</p>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                <input 
+                  type="checkbox" 
+                  checked={!!settings.enableGPS} 
+                  className="sr-only peer"
+                  onChange={(e) => setSettings(prev => ({ ...prev, enableGPS: e.target.checked }))}
+                />
+                <div className="w-10 h-5.5 bg-zinc-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-4.5 after:w-4.5 after:transition-all peer-checked:bg-indigo-600"></div>
+              </label>
+            </div>
+
+            {settings.enableGPS && (
+              <div className="space-y-4 animate-slideDown">
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+                  {/* Latitude */}
+                  <div className="md:col-span-4">
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">พิกัด Latitude (ละติจูด)</label>
+                    <input 
+                      type="number" 
+                      step="any"
+                      placeholder="เช่น 13.7563"
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-slate-800 font-mono"
+                      value={settings.gpsLat !== undefined ? settings.gpsLat : ""}
+                      onChange={(e) => setSettings(prev => ({ ...prev, gpsLat: e.target.value === "" ? undefined : Number(e.target.value) }))}
+                    />
+                  </div>
+
+                  {/* Longitude */}
+                  <div className="md:col-span-4">
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">พิกัด Longitude (ลองจิจูด)</label>
+                    <input 
+                      type="number" 
+                      step="any"
+                      placeholder="เช่น 100.5018"
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-slate-800 font-mono"
+                      value={settings.gpsLng !== undefined ? settings.gpsLng : ""}
+                      onChange={(e) => setSettings(prev => ({ ...prev, gpsLng: e.target.value === "" ? undefined : Number(e.target.value) }))}
+                    />
+                  </div>
+
+                  {/* Max distance */}
+                  <div className="md:col-span-4">
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">รัศมีที่อนุญาตสูงสุด (เมตร)</label>
+                    <input 
+                      type="number" 
+                      min="1"
+                      placeholder="เช่น 50"
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-slate-800 font-semibold text-indigo-600"
+                      value={settings.gpsRadius !== undefined ? settings.gpsRadius : 50}
+                      onChange={(e) => setSettings(prev => ({ ...prev, gpsRadius: Number(e.target.value) }))}
+                    />
+                  </div>
+                </div>
+
+                {/* Get Current Location Button */}
+                <div className="flex flex-col sm:flex-row gap-3 pt-2">
+                  <button
+                    type="button"
+                    disabled={adminGpsLoading}
+                    className="bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/60 font-bold text-xs py-3 px-4 rounded-xl transition flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed disabled:bg-slate-50"
+                    onClick={() => {
+                      setAdminGpsLoading(true);
+                      if (!navigator.geolocation) {
+                        alert("เบราว์เซอร์นี้ไม่รองรับการดึงพิกัด");
+                        setAdminGpsLoading(false);
+                        return;
+                      }
+                      navigator.geolocation.getCurrentPosition(
+                        (position) => {
+                          setSettings(prev => ({
+                            ...prev,
+                            gpsLat: Number(position.coords.latitude.toFixed(6)),
+                            gpsLng: Number(position.coords.longitude.toFixed(6))
+                          }));
+                          setAdminGpsLoading(false);
+                        },
+                        (err) => {
+                          alert(`ไม่สามารถดึงตำแหน่งพิกัดปัจจุบันได้: ${err.message}`);
+                          setAdminGpsLoading(false);
+                        },
+                        { enableHighAccuracy: true, timeout: 8000 }
+                      );
+                    }}
+                  >
+                    {adminGpsLoading ? (
+                      <span className="animate-spin inline-block w-4 h-4 border-2 border-indigo-600 border-t-transparent rounded-full mr-1"></span>
+                    ) : (
+                      <Navigation className="w-4 h-4" />
+                    )}
+                    <span>ดึงพิกัดจากตำแหน่งปัจจุบันของคุณ (Get Current Location)</span>
+                  </button>
+
+                  <div className="text-[10px] text-slate-400 self-center leading-relaxed flex items-center gap-1">
+                    💡 <span>สแตนด์บาย ณ หน้าร้านของคุณ แล้วกดปุ่มดึงพิกัดเพื่อตั้งค่าอัตโนมัติได้อย่างรวดเร็ว</span>
+                  </div>
+                </div>
+
+                <div className="bg-slate-50 rounded-2xl p-4 border border-slate-100 text-[11px] leading-relaxed text-slate-500 space-y-1">
+                  <p className="font-bold text-slate-800">📌 คำอธิบายระบบการจำกัดระยะ:</p>
+                  <p>• เมื่อระบบถูกเปิดใช้งาน พนักงานที่ทำการกด Clock-In หรือ Clock-Out จะต้องเปิดรับสัญญาณพิกัด GPS บนเบราว์เซอร์ด้วย</p>
+                  <p>• ระบบจะคำนวณระยะทางจริงจาก ละติจูด/ลองจิจูด ปัจจุบันของพนักงาน เทียบกับพิกัดร้านค้าที่กรอกไว้</p>
+                  <p>• หากระยะห่างเกินจำนวนเมตรที่ระบุ (เช่น <b>50 เมตร</b>) ระบบจะบล็อกการลงเวลาและแจ้งเตือนพนักงานให้เข้าใกล้ร้านทันที</p>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Admin Passcode Card */}
+          <div className="bg-white rounded-3xl p-6 border border-slate-200/80 shadow-xs">
+            <h2 className="text-md font-bold text-slate-900 mb-1 flex items-center gap-1.5">
+              <Lock className="w-5 h-5 text-indigo-600" />
+              <span>ตั้งค่ารหัสผ่านผู้ดูแลระบบ (Admin Passcode)</span>
+            </h2>
+            <p className="text-xs text-slate-500 mb-6">รหัสผ่านสำหรับเข้าสู่โหมดผู้ดูแลระบบเพื่อทำการจัดการพนักงาน รายงานเงินเดือน และแก้ไขตารางงาน</p>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1.5">รหัสผ่านสำหรับเปิดใช้งาน Admin Mode (แนะนำให้กำหนดเป็นตัวเลข 4-6 หลัก)</label>
+              <input 
+                type="text" 
+                placeholder="ค่าเริ่มต้นคือ 9999"
+                maxLength={10}
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-slate-800 font-mono"
+                value={settings.adminPin || "9999"}
+                onChange={(e) => setSettings(prev => ({ ...prev, adminPin: e.target.value.replace(/[^0-9]/g, "") }))}
+              />
+              <p className="text-[10px] text-slate-400 mt-2">
+                * เมื่ออยู่ในสถานะล็อค (Employee Mode) แท็บ Staff Management, Payroll & OT และ ตั้งค่าระบบ จะไม่ถูกแสดงให้พนักงานแก้ไขได้จนกว่าจะใส่รหัสผ่านนี้ได้ถูกต้อง
+              </p>
+            </div>
+          </div>
+
+          {/* Danger Zone: Wipe All Data */}
+          <div className="bg-red-50/50 rounded-3xl p-6 border border-red-200/60 shadow-xs">
+            <h2 className="text-md font-bold text-red-950 mb-1 flex items-center gap-1.5">
+              <Trash2 className="w-5 h-5 text-red-600" />
+              <span>เขตจัดการข้อมูลวิกฤต (Danger Zone)</span>
+            </h2>
+            <p className="text-xs text-red-700/80 mb-5">
+              หากต้องการเริ่มใช้งานโปรแกรมใหม่แบบสะอาดหมดจด ไม่มีข้อมูลพนักงานหรือข้อมูลประวัติการสแตมป์เก่าเหลืออยู่ คุณสามารถทำการล้างข้อมูลทั้งหมดออกได้ทันที
+            </p>
+            <div>
+              <button
+                type="button"
+                onClick={() => setShowClearDataModal(true)}
+                className="bg-red-600 hover:bg-red-700 text-white font-bold text-xs py-3 px-5 rounded-2xl transition flex items-center justify-center gap-2 cursor-pointer shadow-xs active:scale-[0.98]"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>ล้างข้อมูลทั้งหมดในโปรแกรม (เริ่มใช้งานใหม่)</span>
+              </button>
+              <p className="text-[10px] text-red-400 mt-2">
+                * ข้อมูลทั้งหมดของบัญชี {user?.email} จะถูกลบออกจากฐานข้อมูลระบบ Cloud Firestore ถาวร
+              </p>
+            </div>
+          </div>
+
+        </div>
+      )}
+
+         {/* EMPLOYEE CHANGE PIN MODAL */}
+        {showChangePinModal && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl border border-slate-100 text-center relative overflow-hidden animate-scaleUp">
+              <div className="absolute top-0 inset-x-0 h-1.5 bg-indigo-600"></div>
+              
+              <div className="w-14 h-14 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto mb-4">
+                <KeyRound className="w-7 h-7 animate-pulse" />
+              </div>
+
+              <h3 className="text-lg font-bold text-slate-900 mb-1">
+                เปลี่ยนรหัสผ่านพนักงาน
+              </h3>
+              <p className="text-xs text-slate-500 mb-6">
+                กำหนดรหัสผ่านใหม่ (รหัสตัวเลข 4 หลัก) สำหรับใช้บันทึกเวลาของคุณ
+              </p>
+
+              {changePinSuccess ? (
+                <div className="bg-emerald-50 text-emerald-700 py-4 px-3 rounded-2xl border border-emerald-100 flex flex-col items-center gap-1.5 animate-fadeIn">
+                  <Check className="w-6 h-6 text-emerald-600" />
+                  <span className="font-bold text-sm">{changePinSuccess}</span>
+                </div>
+              ) : (
+                <form onSubmit={handleVerifyAndChangePin} className="space-y-4">
+                  <div className="text-left">
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">รหัสผ่านใหม่ (เลข 4 หลัก)</label>
+                    <input
+                      type="password"
+                      placeholder="เช่น 1234"
+                      maxLength={4}
+                      className="w-full border border-slate-200 focus:border-indigo-500 rounded-xl px-4 py-2.5 text-center text-lg font-bold focus:outline-none font-mono tracking-widest bg-slate-50"
+                      value={newPinInput}
+                      onChange={(e) => setNewPinInput(e.target.value.replace(/[^0-9]/g, ""))}
+                    />
+                  </div>
+
+                  <div className="text-left">
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">ยืนยันรหัสผ่านใหม่อีกครั้ง</label>
+                    <input
+                      type="password"
+                      placeholder="ระบุตัวเลขเดิมอีกครั้ง"
+                      maxLength={4}
+                      className="w-full border border-slate-200 focus:border-indigo-500 rounded-xl px-4 py-2.5 text-center text-lg font-bold focus:outline-none font-mono tracking-widest bg-slate-50"
+                      value={confirmNewPinInput}
+                      onChange={(e) => setConfirmNewPinInput(e.target.value.replace(/[^0-9]/g, ""))}
+                    />
+                  </div>
+
+                  {changePinError && (
+                    <p className="text-xs text-red-600 mt-2 font-medium flex items-center justify-center gap-1 bg-red-50 py-1.5 px-3 rounded-lg border border-red-100">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{changePinError}</span>
+                    </p>
+                  )}
+
+                  <div className="flex gap-2.5 pt-2">
+                    <button
+                      type="button"
+                      className="flex-1 border border-slate-200 hover:bg-slate-50 text-slate-600 font-semibold py-2.5 rounded-xl text-xs transition cursor-pointer"
+                      onClick={() => {
+                        setShowChangePinModal(false);
+                        setChangePinEmpId("");
+                      }}
+                    >
+                      ยกเลิก
+                    </button>
+                    <button
+                      type="submit"
+                      className="flex-1 bg-slate-900 hover:bg-slate-800 text-white font-bold py-2.5 rounded-xl text-xs transition cursor-pointer"
+                    >
+                      บันทึกรหัสใหม่
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ADMIN UNLOCK ACCESS MODAL */}
+        {showAdminUnlockModal && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl border border-slate-100 text-center relative overflow-hidden animate-scaleUp">
+              <div className="absolute top-0 inset-x-0 h-1.5 bg-indigo-600"></div>
+              
+              <div className="w-14 h-14 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto mb-4">
+                <Lock className="w-7 h-7 animate-bounce" />
+              </div>
+
+              <h3 className="text-lg font-bold text-slate-900 mb-1">
+                ระบบจัดการร้านค้า (Manager Mode)
+              </h3>
+              <p className="text-xs text-slate-500 mb-6">
+                กรุณากรอกรหัสผ่านเพื่อเข้าสู่โหมดตั้งค่าและจัดการพนักงาน
+              </p>
+
+              <form onSubmit={handleVerifyAdminUnlock} className="space-y-4">
+                <div>
+                  <input
+                    type="password"
+                    placeholder="กรอกรหัสผ่าน"
+                    autoFocus
+                    maxLength={10}
+                    className="w-full border-2 border-slate-200 focus:border-indigo-500 rounded-xl px-4 py-3 text-center text-lg font-bold focus:outline-none font-mono tracking-widest bg-slate-50"
+                    value={adminUnlockInput}
+                    onChange={(e) => setAdminUnlockInput(e.target.value.replace(/[^0-9]/g, ""))}
+                  />
+                  {adminUnlockError && (
+                    <p className="text-xs text-red-600 mt-2 font-medium flex items-center justify-center gap-1 bg-red-50 py-1.5 px-3 rounded-lg border border-red-100">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{adminUnlockError}</span>
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex gap-2.5 pt-2">
+                  <button
+                    type="button"
+                    className="flex-1 border border-slate-200 hover:bg-slate-50 text-slate-600 font-semibold py-2.5 rounded-xl text-xs transition cursor-pointer"
+                    onClick={() => {
+                      setShowAdminUnlockModal(false);
+                      setPendingTab(null);
+                    }}
+                  >
+                    ยกเลิก / ปิด
+                  </button>
+                  <button
+                    type="submit"
+                    className="flex-1 bg-slate-900 hover:bg-slate-800 text-white font-bold py-2.5 rounded-xl text-xs transition cursor-pointer"
+                  >
+                    ยืนยัน / ปลดล็อค
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
+        {/* CUSTOM CONFIRM CLEAR ALL DATA MODAL */}
+        {showClearDataModal && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 text-center relative overflow-hidden animate-scaleUp">
+              <div className="absolute top-0 inset-x-0 h-1.5 bg-red-600"></div>
+              
+              <div className="w-14 h-14 rounded-2xl bg-red-50 text-red-600 flex items-center justify-center mx-auto mb-4">
+                <Trash2 className="w-7 h-7 animate-pulse" />
+              </div>
+
+              <h3 className="text-lg font-bold text-slate-900 mb-2">
+                ยืนยันการล้างข้อมูลทั้งหมด?
+              </h3>
+              
+              <div className="text-xs text-slate-500 space-y-2 mb-6 text-left bg-slate-50 p-4 rounded-2xl border border-slate-100">
+                <p className="font-bold text-red-600">⚠️ คำเตือนสำคัญมาก:</p>
+                <p>• ข้อมูลพนักงานและประวัติตารางเวลาทั้งหมดของบัญชี <b className="text-slate-800">{user?.email}</b> จะถูกลบออกถาวร</p>
+                <p>• ประวัติการสแตมป์เข้า-ออกงาน รายวัน รายเดือน ทั้งหมดจะหายไปทันที</p>
+                <p>• การตั้งค่าเวลาร้านและพิกัด GPS จะถูกรีเซ็ตกลับเป็นค่าเริ่มต้น</p>
+                <p className="font-semibold text-slate-700">* การกระทำนี้ไม่สามารถย้อนคืนหรือกู้คืนได้ทุกกรณี</p>
+              </div>
+
+              <div className="flex gap-2.5">
+                <button
+                  type="button"
+                  className="flex-1 border border-slate-200 hover:bg-slate-50 text-slate-600 font-semibold py-3 rounded-2xl text-xs transition cursor-pointer"
+                  onClick={() => setShowClearDataModal(false)}
+                >
+                  ยกเลิก / ไม่ลบ
+                </button>
+                <button
+                  type="button"
+                  className="flex-1 bg-red-600 hover:bg-red-700 text-white font-bold py-3 rounded-2xl text-xs transition cursor-pointer shadow-xs shadow-red-900/10 active:scale-[0.98]"
+                  onClick={async () => {
+                    setShowClearDataModal(false);
+                    await clearAllUserData();
+                    setShowClearSuccessModal(true);
+                  }}
+                >
+                  ยืนยันลบถาวร
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* CUSTOM CLEAR DATA SUCCESS MODAL */}
+        {showClearSuccessModal && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl border border-slate-100 text-center relative overflow-hidden animate-scaleUp">
+              <div className="absolute top-0 inset-x-0 h-1.5 bg-emerald-500"></div>
+              
+              <div className="w-14 h-14 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center mx-auto mb-4">
+                <Check className="w-7 h-7" />
+              </div>
+
+              <h3 className="text-lg font-bold text-slate-900 mb-2">
+                ล้างข้อมูลสำเร็จแล้ว!
+              </h3>
+              <p className="text-xs text-slate-500 mb-6 px-2">
+                ระบบจัดการร้านค้าได้รับการรีเซ็ตเรียบร้อยแล้ว ทุกอย่างกลายเป็นระบบใหม่ที่สะอาดหมดจด พร้อมสำหรับการเริ่มเพิ่มพนักงานและบันทึกเวลาทำงานรอบใหม่ทันที
+              </p>
+
+              <button
+                type="button"
+                className="w-full bg-slate-950 hover:bg-slate-900 text-white font-bold py-3 rounded-2xl text-xs transition cursor-pointer"
+                onClick={() => setShowClearSuccessModal(false)}
+              >
+                ตกลง / เริ่มต้นใช้งานใหม่
+              </button>
+            </div>
+          </div>
+        )}
+
+
+
+      </main>
+      </div>
+    </div>
+  );
+}

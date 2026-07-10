@@ -1,0 +1,75 @@
+{
+  "entities": {
+    "Employee": {
+      "title": "Employee",
+      "description": "Employee profiles with settings and base pay info",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "role": { "type": "string" },
+        "pin": { "type": "string", "description": "4-digit pin" },
+        "salaryType": { "type": "string", "enum": ["monthly", "daily"] },
+        "baseSalary": { "type": "number" },
+        "otRatePerHour": { "type": "number" },
+        "lateDeductionPerMinute": { "type": "number" },
+        "absentDeductionPerDay": { "type": "number" },
+        "workDays": { "type": "array", "items": { "type": "number" } },
+        "isActive": { "type": "boolean" },
+        "avatarColor": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["name", "role", "pin", "salaryType", "baseSalary", "otRatePerHour", "lateDeductionPerMinute", "absentDeductionPerDay", "workDays", "isActive", "avatarColor", "createdAt"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Daily attendance logs for an employee",
+      "type": "object",
+      "properties": {
+        "employeeId": { "type": "string" },
+        "employeeName": { "type": "string" },
+        "date": { "type": "string", "description": "YYYY-MM-DD" },
+        "clockIn": { "type": ["string", "null"] },
+        "clockOut": { "type": ["string", "null"] },
+        "status": { "type": "string", "enum": ["present", "late", "absent", "half_day", "rest_day"] },
+        "workMinutes": { "type": "number" },
+        "otMinutes": { "type": "number" },
+        "lateMinutes": { "type": "number" },
+        "deductions": { "type": "number" },
+        "expectedWorkHours": { "type": "number" },
+        "notes": { "type": "string" },
+        "isManuallyEdited": { "type": "boolean" }
+      },
+      "required": ["employeeId", "employeeName", "date", "status", "workMinutes", "otMinutes", "lateMinutes", "deductions", "expectedWorkHours"]
+    },
+    "GeneralSettings": {
+      "title": "GeneralSettings",
+      "description": "Store settings",
+      "type": "object",
+      "properties": {
+        "storeName": { "type": "string" },
+        "workStartTime": { "type": "string" },
+        "workEndTime": { "type": "string" },
+        "breakStartTime": { "type": "string" },
+        "breakEndTime": { "type": "string" },
+        "lineNotifyToken": { "type": "string" },
+        "enableLineNotifications": { "type": "boolean" },
+        "gracePeriodMinutes": { "type": "number" }
+      },
+      "required": ["storeName", "workStartTime", "workEndTime", "breakStartTime", "breakEndTime", "enableLineNotifications", "gracePeriodMinutes"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/settings/general": {
+      "schema": { "$ref": "#/entities/GeneralSettings" },
+      "description": "Store settings scoped by user"
+    },
+    "/users/{userId}/employees/{employeeId}": {
+      "schema": { "$ref": "#/entities/Employee" },
+      "description": "Employee profiles scoped by user"
+    },
+    "/users/{userId}/attendanceRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Daily attendance logs scoped by user"
+    }
+  }
+}
