@@ -92,21 +92,66 @@ export function calculateEmployeeMonthlyPayroll(
   const sickLeaveDays = empRecords.filter((r) => r.status === "sick_leave").length;
   const personalLeaveDays = empRecords.filter((r) => r.status === "personal_leave").length;
   const vacationLeaveDays = empRecords.filter((r) => r.status === "vacation_leave").length;
+  const totalLeavesThisMonth = sickLeaveDays + personalLeaveDays + vacationLeaveDays;
 
-  const totalLateMinutes = empRecords.reduce((sum, r) => sum + r.lateMinutes, 0);
-  const totalOtMinutes = settings.enableOT !== false ? empRecords.reduce((sum, r) => sum + r.otMinutes, 0) : 0;
-  const lateDeduction = settings.enableLateDeduction !== false ? empRecords.filter((r) => r.status === "late").reduce((sum, r) => sum + r.deductions, 0) : 0;
+  // Yearly statistics for the selected year
+  const yearPrefix = `${year}-`;
+  const empRecordsYear = records.filter(
+    (r) => r.employeeId === employee.id && r.date.startsWith(yearPrefix)
+  );
+
+  const absentDaysYear = empRecordsYear.filter((r) => r.status === "absent").length;
+  const sickLeaveDaysYear = empRecordsYear.filter((r) => r.status === "sick_leave").length;
+  const personalLeaveDaysYear = empRecordsYear.filter((r) => r.status === "personal_leave").length;
+  const vacationLeaveDaysYear = empRecordsYear.filter((r) => r.status === "vacation_leave").length;
+  const totalLeavesYear = sickLeaveDaysYear + personalLeaveDaysYear + vacationLeaveDaysYear;
+
+  // Exceeded absences calculations (Monthly and Yearly limits)
+  const maxAbsMonth = settings.maxAbsencesPerMonth ?? 999;
+  const maxAbsYear = settings.maxAbsencesPerYear ?? 999;
+
+  const exceededAbsenceMonth = Math.max(0, absentDays - maxAbsMonth);
+  const exceededAbsenceYearThisMonth = Math.max(0, Math.min(absentDays, absentDaysYear - maxAbsYear));
   
+  const exceededAbsenceDaysThisMonth = Math.max(exceededAbsenceMonth, exceededAbsenceYearThisMonth);
+  const exceededAbsenceDeduction = exceededAbsenceDaysThisMonth * (settings.exceededAbsenceDeductionPerDay ?? 0);
+
   // Leave configurations: default Sick/Vacation as paid (no deduction), Personal as unpaid (deduction)
   const isDeductSick = settings.deductSickLeave === true;
   const isDeductPersonal = settings.deductPersonalLeave !== false;
   const isDeductVacation = settings.deductVacationLeave === true;
 
-  // Absence & leave deductions
-  const unpaidSickLeaveDays = isDeductSick ? sickLeaveDays : 0;
-  const unpaidPersonalLeaveDays = isDeductPersonal ? personalLeaveDays : 0;
-  const unpaidVacationLeaveDays = isDeductVacation ? vacationLeaveDays : 0;
-  const totalUnpaidLeaveDays = unpaidSickLeaveDays + unpaidPersonalLeaveDays + unpaidVacationLeaveDays;
+  // Specific leave limits (Yearly)
+  const maxSickYear = settings.maxSickLeavePerYear ?? 999;
+  const maxPersYear = settings.maxPersonalLeavePerYear ?? 999;
+  const maxVacYear = settings.maxVacationLeavePerYear ?? 999;
+
+  const exceededSickYearThisMonth = Math.max(0, Math.min(sickLeaveDays, sickLeaveDaysYear - maxSickYear));
+  const exceededPersYearThisMonth = Math.max(0, Math.min(personalLeaveDays, personalLeaveDaysYear - maxPersYear));
+  const exceededVacYearThisMonth = Math.max(0, Math.min(vacationLeaveDays, vacationLeaveDaysYear - maxVacYear));
+
+  // Leaves treated as unpaid due to exceeding limits or by settings configuration
+  const unpaidSickLeaveDays = isDeductSick ? sickLeaveDays : exceededSickYearThisMonth;
+  const unpaidPersonalLeaveDays = isDeductPersonal ? personalLeaveDays : exceededPersYearThisMonth;
+  const unpaidVacationLeaveDays = isDeductVacation ? vacationLeaveDays : exceededVacYearThisMonth;
+
+  let totalUnpaidLeaveDays = unpaidSickLeaveDays + unpaidPersonalLeaveDays + unpaidVacationLeaveDays;
+
+  // General leave limits (Monthly / Yearly total leaves)
+  const maxLeavesMonth = settings.maxLeavesPerMonth ?? 999;
+  const maxLeavesYear = settings.maxLeavesPerYear ?? 999;
+
+  const exceededLeavesMonth = Math.max(0, totalLeavesThisMonth - maxLeavesMonth);
+  const exceededLeavesYearThisMonth = Math.max(0, Math.min(totalLeavesThisMonth, totalLeavesYear - maxLeavesYear));
+  const exceededTotalLeavesThisMonth = Math.max(exceededLeavesMonth, exceededLeavesYearThisMonth);
+
+  // Apply general limits if they are more restrictive
+  totalUnpaidLeaveDays = Math.max(totalUnpaidLeaveDays, exceededTotalLeavesThisMonth);
+  totalUnpaidLeaveDays = Math.min(totalUnpaidLeaveDays, totalLeavesThisMonth);
+
+  const totalLateMinutes = empRecords.reduce((sum, r) => sum + r.lateMinutes, 0);
+  const totalOtMinutes = settings.enableOT !== false ? empRecords.reduce((sum, r) => sum + r.otMinutes, 0) : 0;
+  const lateDeduction = settings.enableLateDeduction !== false ? empRecords.filter((r) => r.status === "late").reduce((sum, r) => sum + r.deductions, 0) : 0;
 
   let absentDeduction = 0;
   if (employee.salaryType === "monthly") {
@@ -119,10 +164,7 @@ export function calculateEmployeeMonthlyPayroll(
     baseEarnings = employee.baseSalary;
   } else {
     // daily workers get paid per present day + paid leave days
-    const paidSickLeaveDays = isDeductSick ? 0 : sickLeaveDays;
-    const paidPersonalLeaveDays = isDeductPersonal ? 0 : personalLeaveDays;
-    const paidVacationLeaveDays = isDeductVacation ? 0 : vacationLeaveDays;
-    const totalPaidDays = presentDays + paidSickLeaveDays + paidPersonalLeaveDays + paidVacationLeaveDays;
+    const totalPaidDays = Math.max(0, presentDays + (totalLeavesThisMonth - totalUnpaidLeaveDays));
     baseEarnings = totalPaidDays * employee.baseSalary;
   }
 
@@ -130,8 +172,8 @@ export function calculateEmployeeMonthlyPayroll(
   const otHours = totalOtMinutes / 60;
   const otEarnings = settings.enableOT !== false ? Math.round(otHours * employee.otRatePerHour) : 0;
 
-  // Total deductions
-  const totalDeductions = Math.round(lateDeduction + absentDeduction);
+  // Total deductions (includes regular late/absence deductions + exceeded absence penalty)
+  const totalDeductions = Math.round(lateDeduction + absentDeduction + exceededAbsenceDeduction);
 
   // Net wage
   const netSalary = Math.round(baseEarnings + otEarnings - totalDeductions);
@@ -158,6 +200,18 @@ export function calculateEmployeeMonthlyPayroll(
     baseEarnings,
     netSalary,
     recordsInMonth: empRecords,
+    
+    // New fields returned for extended reporting
+    absentDaysYear,
+    sickLeaveDaysYear,
+    personalLeaveDaysYear,
+    vacationLeaveDaysYear,
+    totalLeavesThisMonth,
+    totalLeavesYear,
+    exceededAbsenceDaysThisMonth,
+    exceededAbsenceDeduction,
+    totalUnpaidLeaveDays,
+    exceededTotalLeavesThisMonth,
   };
 }
 

@@ -16,7 +16,8 @@
         "workDays": { "type": "array", "items": { "type": "number" } },
         "isActive": { "type": "boolean" },
         "avatarColor": { "type": "string" },
-        "createdAt": { "type": "string" }
+        "createdAt": { "type": "string" },
+        "photoUrl": { "type": "string" }
       },
       "required": ["name", "role", "pin", "salaryType", "baseSalary", "otRatePerHour", "lateDeductionPerMinute", "absentDeductionPerDay", "workDays", "isActive", "avatarColor", "createdAt"]
     },
@@ -53,12 +54,26 @@
         "breakEndTime": { "type": "string" },
         "lineNotifyToken": { "type": "string" },
         "enableLineNotifications": { "type": "boolean" },
-        "gracePeriodMinutes": { "type": "number" }
+        "gracePeriodMinutes": { "type": "number" },
+        "connectionCode": { "type": "string" }
       },
       "required": ["storeName", "workStartTime", "workEndTime", "breakStartTime", "breakEndTime", "enableLineNotifications", "gracePeriodMinutes"]
+    },
+    "ShopCodeMapping": {
+      "title": "ShopCodeMapping",
+      "description": "Mapping of randomized connection code to owner user UID",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" }
+      },
+      "required": ["ownerUid"]
     }
   },
   "firestore": {
+    "/shop_codes/{code}": {
+      "schema": { "$ref": "#/entities/ShopCodeMapping" },
+      "description": "Mapping of connection code to owner user UID"
+    },
     "/users/{userId}/settings/general": {
       "schema": { "$ref": "#/entities/GeneralSettings" },
       "description": "Store settings scoped by user"

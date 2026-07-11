@@ -1,9 +1,8 @@
 import { useState, useEffect, SetStateAction, Dispatch } from "react";
 import { collection, doc, setDoc, deleteDoc, onSnapshot, getDoc } from "firebase/firestore";
-import { onAuthStateChanged, User, signInWithPopup, GoogleAuthProvider } from "firebase/auth";
-import { db, auth } from "./firebase";
+import { db } from "./firebase";
 import { Employee, AttendanceRecord, GeneralSettings } from "./types";
-import { DEFAULT_SETTINGS, MOCK_EMPLOYEES, generateMockAttendance } from "./data";
+import { DEFAULT_SETTINGS } from "./data";
 
 export enum OperationType {
   CREATE = 'create',
@@ -14,6 +13,12 @@ export enum OperationType {
   WRITE = 'write',
 }
 
+export interface CustomUser {
+  uid: string;
+  email: string;
+  displayName: string;
+}
+
 export interface FirestoreErrorInfo {
   error: string;
   operationType: OperationType;
@@ -21,29 +26,15 @@ export interface FirestoreErrorInfo {
   authInfo: {
     userId?: string | null;
     email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
   }
 }
 
-export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null, userId?: string) {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo: auth.currentUser?.providerData?.map(provider => ({
-        providerId: provider.providerId,
-        email: provider.email,
-      })) || []
+      userId: userId || null,
+      email: userId || null,
     },
     operationType,
     path
@@ -54,122 +45,136 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
 
 export function useFirebaseData() {
   const [isReady, setIsReady] = useState(false);
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<CustomUser | null>(null);
   const [authResolved, setAuthResolved] = useState(false);
   const [settings, setSettingsState] = useState<GeneralSettings>(DEFAULT_SETTINGS);
   const [employees, setEmployeesState] = useState<Employee[]>([]);
   const [attendance, setAttendanceState] = useState<AttendanceRecord[]>([]);
+  const [authError, setAuthError] = useState<string | null>(null);
 
+  // Initialize Auth on Mount: Auto-login from localStorage
+  useEffect(() => {
+    const initAuth = async () => {
+      const storedUsername = localStorage.getItem("shiftmaster_login_username");
+      const storedPassword = localStorage.getItem("shiftmaster_login_password");
+
+      if (storedUsername && storedPassword) {
+        const usernameClean = storedUsername.trim().toLowerCase();
+        try {
+          const settingsRef = doc(db, "users", usernameClean, "settings", "general");
+          const settingsSnap = await getDoc(settingsRef);
+          if (settingsSnap.exists()) {
+            const data = settingsSnap.data();
+            // Check password stored in Settings document
+            if (data.ownerPassword === storedPassword) {
+              setUser({
+                uid: usernameClean,
+                email: `${usernameClean}@shiftmaster.com`,
+                displayName: usernameClean
+              });
+              setAuthResolved(true);
+              return;
+            }
+          }
+        } catch (e) {
+          console.error("Auto login recovery failed", e);
+        }
+      }
+      
+      // If we also had auto login email credentials previously, clean them up or reset
+      setUser(null);
+      setAuthResolved(true);
+    };
+
+    initAuth();
+  }, []);
+
+  // Setup Firestore Real-time listeners when user state changes
   useEffect(() => {
     let unsubSettings: (() => void) | null = null;
     let unsubEmps: (() => void) | null = null;
     let unsubAtt: (() => void) | null = null;
 
     const cleanupListeners = () => {
-      if (unsubSettings) {
-        unsubSettings();
-        unsubSettings = null;
-      }
-      if (unsubEmps) {
-        unsubEmps();
-        unsubEmps = null;
-      }
-      if (unsubAtt) {
-        unsubAtt();
-        unsubAtt = null;
-      }
+      if (unsubSettings) { unsubSettings(); unsubSettings = null; }
+      if (unsubEmps) { unsubEmps(); unsubEmps = null; }
+      if (unsubAtt) { unsubAtt(); unsubAtt = null; }
     };
 
-    const unsubAuth = onAuthStateChanged(auth, async (u) => {
-      // First, always clean up any existing listeners to prevent leaks or mixed subscriptions
-      cleanupListeners();
+    cleanupListeners();
 
-      // Clear all state immediately to prevent cross-account leakage or visual residue during switch
+    if (user) {
+      const uid = user.uid;
+      const settingsPath = `users/${uid}/settings/general`;
+      const settingsRef = doc(db, "users", uid, "settings", "general");
+
+      // 1. Settings listener
+      unsubSettings = onSnapshot(settingsRef, async (docSnap) => {
+         if (docSnap.exists()) {
+           const data = docSnap.data() as GeneralSettings;
+           if (!data.connectionCode) {
+             // Generate a randomized, scrambled connection code
+             const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+             let code = "";
+             for (let i = 0; i < 16; i++) {
+               code += chars.charAt(Math.floor(Math.random() * chars.length));
+             }
+             const updated = { ...data, connectionCode: code };
+             // Save to user settings
+             await setDoc(settingsRef, updated);
+             // Also register it in the shop_codes collection
+             await setDoc(doc(db, "shop_codes", code), { ownerUid: uid });
+           } else {
+             setSettingsState(data);
+           }
+         }
+      }, (err) => {
+         console.error("Settings listener error", err);
+      });
+
+      // 2. Employees listener
+      const empsPath = `users/${uid}/employees`;
+      const empsCollectionRef = collection(db, "users", uid, "employees");
+      unsubEmps = onSnapshot(empsCollectionRef, (snapshot) => {
+         const emps: Employee[] = [];
+         snapshot.forEach(d => emps.push(d.data() as Employee));
+         setEmployeesState(emps);
+      }, (err) => {
+         console.error("Employees listener error", err);
+      });
+
+      // 3. Attendance listener
+      const attPath = `users/${uid}/attendanceRecords`;
+      const attCollectionRef = collection(db, "users", uid, "attendanceRecords");
+      unsubAtt = onSnapshot(attCollectionRef, (snapshot) => {
+         const recs: AttendanceRecord[] = [];
+         snapshot.forEach(d => recs.push(d.data() as AttendanceRecord));
+         setAttendanceState(recs);
+         setIsReady(true);
+      }, (err) => {
+         console.error("Attendance listener error", err);
+      });
+    } else {
       setSettingsState(DEFAULT_SETTINGS);
       setEmployeesState([]);
       setAttendanceState([]);
       setIsReady(false);
-
-      setUser(u);
-      setAuthResolved(true);
-
-      if (u) {
-        // Authenticated! Now setup listeners scoped by user's UID (multi-tenant store isolation)
-        try {
-          const settingsPath = `users/${u.uid}/settings/general`;
-          const settingsRef = doc(db, "users", u.uid, "settings", "general");
-          let settingsSnap;
-          try {
-            settingsSnap = await getDoc(settingsRef);
-          } catch (err) {
-            handleFirestoreError(err, OperationType.GET, settingsPath);
-            return;
-          }
-
-          if (!settingsSnap.exists()) {
-            try {
-              await setDoc(settingsRef, DEFAULT_SETTINGS);
-            } catch (err) {
-              handleFirestoreError(err, OperationType.WRITE, settingsPath);
-              return;
-            }
-          }
-          
-          unsubSettings = onSnapshot(settingsRef, (docSnap) => {
-             if (docSnap.exists()) {
-               setSettingsState(docSnap.data() as GeneralSettings);
-             }
-          }, (err) => {
-             handleFirestoreError(err, OperationType.GET, settingsPath);
-          });
-
-          const empsPath = `users/${u.uid}/employees`;
-          const empsCollectionRef = collection(db, "users", u.uid, "employees");
-          unsubEmps = onSnapshot(empsCollectionRef, (snapshot) => {
-             const emps: Employee[] = [];
-             snapshot.forEach(d => emps.push(d.data() as Employee));
-             setEmployeesState(emps);
-          }, (err) => {
-             handleFirestoreError(err, OperationType.LIST, empsPath);
-          });
-
-          const attPath = `users/${u.uid}/attendanceRecords`;
-          const attCollectionRef = collection(db, "users", u.uid, "attendanceRecords");
-          unsubAtt = onSnapshot(attCollectionRef, (snapshot) => {
-             const recs: AttendanceRecord[] = [];
-             snapshot.forEach(d => recs.push(d.data() as AttendanceRecord));
-             setAttendanceState(recs);
-             setIsReady(true);
-          }, (err) => {
-             handleFirestoreError(err, OperationType.LIST, attPath);
-          });
-
-        } catch(e) {
-          console.error("Error setting up listeners", e);
-        }
-      } else {
-        // Clear all state immediately on logout to prevent cross-account leakage
-        setSettingsState(DEFAULT_SETTINGS);
-        setEmployeesState([]);
-        setAttendanceState([]);
-        setIsReady(false);
-      }
-    });
+    }
 
     return () => {
-      unsubAuth();
       cleanupListeners();
     };
-  }, []);
+  }, [user]);
 
+  // Expose Dispatch methods for synchronized writes
   const setSettings: Dispatch<SetStateAction<GeneralSettings>> = (action) => {
     setSettingsState((prev) => {
       const next = typeof action === "function" ? action(prev) : action;
-      const currentUid = auth.currentUser?.uid;
+      const currentUid = user?.uid;
       if (currentUid) {
         const path = `users/${currentUid}/settings/general`;
         setDoc(doc(db, "users", currentUid, "settings", "general"), next).catch((err) => {
-          handleFirestoreError(err, OperationType.WRITE, path);
+          handleFirestoreError(err, OperationType.WRITE, path, currentUid);
         });
       }
       return next;
@@ -179,7 +184,7 @@ export function useFirebaseData() {
   const setEmployees: Dispatch<SetStateAction<Employee[]>> = (action) => {
     setEmployeesState((prev) => {
       const next = typeof action === "function" ? action(prev) : action;
-      const currentUid = auth.currentUser?.uid;
+      const currentUid = user?.uid;
       if (!currentUid) return next;
       
       const addedOrModified = next.filter(n => {
@@ -191,7 +196,7 @@ export function useFirebaseData() {
          const empPath = `users/${currentUid}/employees/${emp.id}`;
          const empRef = doc(db, "users", currentUid, "employees", String(emp.id));
          setDoc(empRef, emp).catch((err) => {
-           handleFirestoreError(err, OperationType.WRITE, empPath);
+           handleFirestoreError(err, OperationType.WRITE, empPath, currentUid);
          });
       });
 
@@ -201,7 +206,7 @@ export function useFirebaseData() {
          const empPath = `users/${currentUid}/employees/${emp.id}`;
          const empRef = doc(db, "users", currentUid, "employees", String(emp.id));
          deleteDoc(empRef).catch((err) => {
-           handleFirestoreError(err, OperationType.DELETE, empPath);
+           handleFirestoreError(err, OperationType.DELETE, empPath, currentUid);
          });
       });
 
@@ -212,7 +217,7 @@ export function useFirebaseData() {
   const setAttendance: Dispatch<SetStateAction<AttendanceRecord[]>> = (action) => {
     setAttendanceState((prev) => {
       const next = typeof action === "function" ? action(prev) : action;
-      const currentUid = auth.currentUser?.uid;
+      const currentUid = user?.uid;
       if (!currentUid) return next;
       
       const addedOrModified = next.filter(n => {
@@ -224,7 +229,7 @@ export function useFirebaseData() {
          const recPath = `users/${currentUid}/attendanceRecords/${rec.id}`;
          const recRef = doc(db, "users", currentUid, "attendanceRecords", String(rec.id));
          setDoc(recRef, rec).catch((err) => {
-           handleFirestoreError(err, OperationType.WRITE, recPath);
+           handleFirestoreError(err, OperationType.WRITE, recPath, currentUid);
          });
       });
 
@@ -232,13 +237,120 @@ export function useFirebaseData() {
     });
   };
 
-  const signInWithGoogle = () => {
-    const provider = new GoogleAuthProvider();
-    signInWithPopup(auth, provider).catch(console.error);
+  // Custom Sign Up - Creates credentials directly inside settings doc in Firestore
+  const signUpWithEmail = async (usernameInput: string, pass: string) => {
+    setAuthError(null);
+    const username = usernameInput.trim().toLowerCase();
+
+    if (!username) {
+      throw new Error("กรุณากรอกชื่อผู้ใช้งาน");
+    }
+    if (!/^[a-zA-Z0-9_]+$/.test(username)) {
+      throw new Error("ชื่อผู้ใช้งาน (Username) ต้องเป็นภาษาอังกฤษ ตัวเลข หรือขีดล่าง (_) เท่านั้น");
+    }
+    if (!pass || pass.length < 6) {
+      throw new Error("รหัสผ่านต้องมีความยาวอย่างน้อย 6 ตัวอักษร");
+    }
+
+    try {
+      const settingsRef = doc(db, "users", username, "settings", "general");
+      const settingsSnap = await getDoc(settingsRef);
+      if (settingsSnap.exists()) {
+        throw new Error("ชื่อผู้ใช้งานนี้ถูกใช้งานไปแล้วในระบบ กรุณาใช้ชื่ออื่นในการสมัครสมาชิก");
+      }
+
+      // Generate a randomized, scrambled connection code
+      const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+      let code = "";
+      for (let i = 0; i < 16; i++) {
+        code += chars.charAt(Math.floor(Math.random() * chars.length));
+      }
+
+      // Initialize the settings doc with default settings, connectionCode, and store the ownerPassword
+      const initialSettings: GeneralSettings & { ownerPassword?: string } = {
+        ...DEFAULT_SETTINGS,
+        storeName: `ร้านค้าของ ${username}`,
+        ownerPassword: pass,
+        connectionCode: code
+      };
+
+      await setDoc(settingsRef, initialSettings);
+      
+      // Also register the connection code in the shop_codes collection mapping
+      await setDoc(doc(db, "shop_codes", code), { ownerUid: username });
+
+      // Save credentials in localStorage for automatic recovery on reload
+      localStorage.setItem("shiftmaster_login_username", username);
+      localStorage.setItem("shiftmaster_login_password", pass);
+
+      // Trigger user login state
+      setUser({
+        uid: username,
+        email: `${username}@shiftmaster.com`,
+        displayName: username
+      });
+    } catch (err: any) {
+      console.error("Custom Sign Up Error:", err);
+      throw new Error(err?.message || String(err));
+    }
+  };
+
+  // Custom Sign In - Authenticates using general settings doc inside Firestore
+  const signInWithEmail = async (usernameInput: string, pass: string) => {
+    setAuthError(null);
+    const username = usernameInput.trim().toLowerCase();
+
+    if (!username) {
+      throw new Error("กรุณากรอกชื่อผู้ใช้งาน");
+    }
+    if (!pass) {
+      throw new Error("กรุณากรอกรหัสผ่าน");
+    }
+
+    try {
+      const settingsRef = doc(db, "users", username, "settings", "general");
+      const settingsSnap = await getDoc(settingsRef);
+      if (!settingsSnap.exists()) {
+        throw new Error("ไม่พบข้อมูลชื่อผู้ใช้งานนี้ในระบบ กรุณาตรวจสอบอีกครั้ง หรือสมัครสมาชิกใหม่");
+      }
+
+      const data = settingsSnap.data();
+      const storedPassword = data.ownerPassword;
+
+      if (!storedPassword || storedPassword !== pass) {
+        throw new Error("รหัสผ่านไม่ถูกต้อง กรุณาตรวจสอบอีกครั้ง");
+      }
+
+      // Save credentials in localStorage for reload recovery
+      localStorage.setItem("shiftmaster_login_username", username);
+      localStorage.setItem("shiftmaster_login_password", pass);
+
+      // Trigger user login state
+      setUser({
+        uid: username,
+        email: `${username}@shiftmaster.com`,
+        displayName: username
+      });
+    } catch (err: any) {
+      console.error("Custom Sign In Error:", err);
+      throw new Error(err?.message || String(err));
+    }
+  };
+
+  // Custom Sign Out
+  const signOut = async () => {
+    localStorage.removeItem("shiftmaster_login_username");
+    localStorage.removeItem("shiftmaster_login_password");
+    setUser(null);
+  };
+
+  // Reset Password (disabled/mocked for custom username scheme)
+  const resetPasswordEmail = async (usernameInput: string) => {
+    throw new Error("การรีเซ็ตรหัสผ่านไม่รองรับในโหมดบัญชีผู้ใช้ส่วนตัวด่วนนี้ กรุณาจดจำรหัสผ่านของท่าน");
   };
 
   const clearAllUserData = async () => {
-    const currentUid = auth.currentUser?.uid;
+    const currentUid = user?.uid;
     if (!currentUid) return;
     
     try {
@@ -254,14 +366,86 @@ export function useFirebaseData() {
       }
       // Reset settings
       const settingsRef = doc(db, "users", currentUid, "settings", "general");
+      const savedPassword = settings.ownerPassword; // Preserve password
       await setDoc(settingsRef, {
         ...DEFAULT_SETTINGS,
-        storeName: "", // Clear completely!
+        storeName: "", 
+        ownerPassword: savedPassword
       });
     } catch (err) {
       console.error("Error clearing all data:", err);
     }
   };
 
-  return { isReady, settings, setSettings, employees, setEmployees, attendance, setAttendance, user, authResolved, signInWithGoogle, clearAllUserData };
+  const changeShopCode = async (newCodeInput: string) => {
+    const ownerUid = user?.uid;
+    if (!ownerUid) throw new Error("กรุณาเข้าสู่ระบบก่อนทำการเปลี่ยนรหัสเชื่อมต่อ");
+
+    const newCode = newCodeInput.trim();
+    if (!newCode) throw new Error("กรุณาระบุรหัสเชื่อมต่อใหม่");
+    
+    if (!/^[a-zA-Z0-9_]+$/.test(newCode)) {
+      throw new Error("รหัสเชื่อมต่อต้องเป็นภาษาอังกฤษ ตัวเลข หรือขีดล่าง (_) เท่านั้น");
+    }
+    if (newCode.length < 4) {
+      throw new Error("รหัสเชื่อมต่อต้องมีความยาวอย่างน้อย 4 ตัวอักษร");
+    }
+
+    const oldCode = settings.connectionCode;
+    if (newCode === oldCode) {
+      return; // No change needed
+    }
+
+    try {
+      // 1. Check if the new connection code is already registered by someone else
+      const mappingRef = doc(db, "shop_codes", newCode);
+      const mappingSnap = await getDoc(mappingRef);
+      if (mappingSnap.exists()) {
+        const existingOwner = mappingSnap.data().ownerUid;
+        if (existingOwner && existingOwner !== ownerUid) {
+          throw new Error("รหัสเชื่อมต่อนี้ถูกใช้งานไปแล้วในระบบ กรุณาใช้รหัสอื่น");
+        }
+      }
+
+      // 2. Register the new connection code in shop_codes mapping
+      await setDoc(mappingRef, { ownerUid: ownerUid });
+
+      // 3. Delete the old connection code mapping if it exists
+      if (oldCode && oldCode !== newCode) {
+        const oldMappingRef = doc(db, "shop_codes", oldCode);
+        await deleteDoc(oldMappingRef);
+      }
+
+      // 4. Update the general settings doc with the new connectionCode
+      const settingsRef = doc(db, "users", ownerUid, "settings", "general");
+      await setDoc(settingsRef, {
+        ...settings,
+        connectionCode: newCode
+      });
+
+    } catch (err: any) {
+      console.error("Change Connection Code Error:", err);
+      throw new Error(err?.message || String(err));
+    }
+  };
+
+  return { 
+    isReady, 
+    settings, 
+    setSettings, 
+    employees, 
+    setEmployees, 
+    attendance, 
+    setAttendance, 
+    user, 
+    authResolved, 
+    signInWithEmail, 
+    signUpWithEmail, 
+    resetPasswordEmail, 
+    clearAllUserData, 
+    changeShopCode,
+    authError, 
+    setAuthError,
+    signOut
+  };
 }

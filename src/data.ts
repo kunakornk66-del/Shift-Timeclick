@@ -19,6 +19,14 @@ export const DEFAULT_SETTINGS: GeneralSettings = {
   deductSickLeave: false,
   deductPersonalLeave: true,
   deductVacationLeave: false,
+  maxAbsencesPerMonth: 1,
+  maxAbsencesPerYear: 10,
+  maxLeavesPerMonth: 3,
+  maxLeavesPerYear: 30,
+  maxPersonalLeavePerYear: 6,
+  maxSickLeavePerYear: 30,
+  maxVacationLeavePerYear: 6,
+  exceededAbsenceDeductionPerDay: 500,
 };
 
 export const MOCK_EMPLOYEES: Employee[] = [

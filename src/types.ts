@@ -15,6 +15,7 @@ export interface Employee {
   avatarColor: string; // Tailwind bg color class
   createdAt: string;
   startDate?: string; // Date of joining/hire in YYYY-MM-DD format
+  photoUrl?: string; // Employee profile photo (Base64 string or URL)
 }
 
 export interface AttendanceRecord {
@@ -53,4 +54,17 @@ export interface GeneralSettings {
   deductSickLeave?: boolean; // whether to deduct money for sick leave
   deductPersonalLeave?: boolean; // whether to deduct money for personal leave
   deductVacationLeave?: boolean; // whether to deduct money for vacation leave
+  
+  // New settings requested by the user
+  maxAbsencesPerMonth?: number; // ขาดได้กี่วันต่อเดือน
+  maxAbsencesPerYear?: number;  // ขาดได้กี่วันต่อปี
+  maxLeavesPerMonth?: number;   // ลาได้กี่วันต่อเดือน
+  maxLeavesPerYear?: number;    // ลาได้กี่วันต่อปี
+  
+  maxPersonalLeavePerYear?: number; // ลากิจได้กี่วันต่อปี
+  maxSickLeavePerYear?: number;     // ลาป่วยได้กี่วันต่อปี
+  maxVacationLeavePerYear?: number; // ลาพักร้อนได้กี่วันต่อปี
+  
+  exceededAbsenceDeductionPerDay?: number; // หักเงินกี่บาทเมื่อขาดเกินที่กำหนด
+  connectionCode?: string; // รหัสเชื่อมต่อพนักงาน (ที่ไม่เกี่ยวกับ username ของร้าน)
 }

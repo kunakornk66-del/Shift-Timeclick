@@ -26,14 +26,16 @@ import {
   MapPin,
   Navigation,
   Menu,
-  RotateCw
+  RotateCw,
+  Zap,
+  Sparkles
 } from "lucide-react";
 import { Employee, AttendanceRecord, GeneralSettings, SalaryType } from "./types";
 import { DEFAULT_SETTINGS, MOCK_EMPLOYEES, generateMockAttendance } from "./data";
 import { calculateAttendanceMinutes, calculateEmployeeMonthlyPayroll, exportToCSV, calculateDistanceMeters, calculateTenure } from "./utils";
 import { useFirebaseData } from "./useFirebase";
-import { db, auth } from "./firebase";
-import { collection, doc, onSnapshot, setDoc } from "firebase/firestore";
+import { db } from "./firebase";
+import { collection, doc, onSnapshot, setDoc, getDoc } from "firebase/firestore";
 
 export default function App() {
   // --- 1. Core State & Data Persistence ---
@@ -47,8 +49,14 @@ export default function App() {
     setAttendance: firebaseSetAttendance, 
     user, 
     authResolved, 
-    signInWithGoogle, 
-    clearAllUserData 
+    signInWithEmail,
+    signUpWithEmail,
+    resetPasswordEmail,
+    clearAllUserData,
+    changeShopCode,
+    authError,
+    setAuthError,
+    signOut
   } = useFirebaseData();
 
   // --- Employee Mobile Mode States ---
@@ -58,9 +66,19 @@ export default function App() {
   const [staffShopId, setStaffShopId] = useState<string>(() => {
     return localStorage.getItem("shiftmaster_staff_shop_id") || "";
   });
+  const [resolvedStaffOwnerUid, setResolvedStaffOwnerUid] = useState<string>(() => {
+    return localStorage.getItem("shiftmaster_resolved_owner_uid") || "";
+  });
   const [staffShopInput, setStaffShopInput] = useState<string>("");
   const [staffShopLoading, setStaffShopLoading] = useState<boolean>(false);
   const [staffShopError, setStaffShopError] = useState<string | null>(null);
+
+  // --- States for editing shop connection code ---
+  const [isEditingShopId, setIsEditingShopId] = useState<boolean>(false);
+  const [newShopIdInput, setNewShopIdInput] = useState<string>("");
+  const [changeShopIdError, setChangeShopIdError] = useState<string | null>(null);
+  const [changeShopIdLoading, setChangeShopIdLoading] = useState<boolean>(false);
+  const [changeShopIdSuccess, setChangeShopIdSuccess] = useState<boolean>(false);
   
   const [staffEmployees, setStaffEmployees] = useState<Employee[]>([]);
   const [staffSettings, setStaffSettings] = useState<GeneralSettings>(DEFAULT_SETTINGS);
@@ -68,8 +86,22 @@ export default function App() {
   const [staffReady, setStaffReady] = useState<boolean>(false);
 
   const [loginRole, setLoginRole] = useState<"select" | "owner" | "employee">("select");
+  const [ownerEmail, setOwnerEmail] = useState<string>("");
+  const [ownerPassword, setOwnerPassword] = useState<string>("");
+  const [ownerIsRegistering, setOwnerIsRegistering] = useState<boolean>(false);
+  const [ownerAuthLoading, setOwnerAuthLoading] = useState<boolean>(false);
+  const [ownerLocalError, setOwnerLocalError] = useState<string | null>(null);
+  const [ownerSuccessMessage, setOwnerSuccessMessage] = useState<string | null>(null);
 
-  // Sync / Listen to Firestore data when in Employee Mobile Mode (knowing the shop UID)
+  const getDisplayUser = (email: string | null | undefined): string => {
+    if (!email) return "ผู้ใช้ระบบ";
+    if (email.endsWith("@shiftmaster.com")) {
+      return email.split("@")[0];
+    }
+    return email;
+  };
+
+  // Sync / Listen to Firestore data when in Employee Mobile Mode (knowing the connection code)
   useEffect(() => {
     if (!staffShopId) {
       setStaffEmployees([]);
@@ -82,49 +114,94 @@ export default function App() {
     setStaffShopLoading(true);
     setStaffShopError(null);
 
-    // 1. Listen to settings
-    const settingsRef = doc(db, "users", staffShopId, "settings", "general");
-    const unsubSettings = onSnapshot(settingsRef, (snap) => {
-      if (snap.exists()) {
-        setStaffSettings(snap.data() as GeneralSettings);
-        setStaffShopError(null);
-        setStaffReady(true);
-      } else {
+    let unsubSettings: (() => void) | null = null;
+    let unsubEmps: (() => void) | null = null;
+    let unsubAtt: (() => void) | null = null;
+
+    const startListening = (ownerUid: string) => {
+      // 1. Listen to settings
+      const settingsRef = doc(db, "users", ownerUid, "settings", "general");
+      unsubSettings = onSnapshot(settingsRef, (snap) => {
+        if (snap.exists()) {
+          setStaffSettings(snap.data() as GeneralSettings);
+          setStaffShopError(null);
+          setStaffReady(true);
+        } else {
+          setStaffShopError("ไม่พบรหัสร้านค้านี้ในระบบ กรุณาตรวจสอบอีกครั้ง");
+          setStaffReady(false);
+        }
+        setStaffShopLoading(false);
+      }, (err) => {
+        console.error(err);
+        setStaffShopError("รหัสร้านค้าไม่ถูกต้อง หรือคุณไม่มีสิทธิ์เข้าถึงข้อมูลในขณะนี้");
+        setStaffReady(false);
+        setStaffShopLoading(false);
+      });
+
+      // 2. Listen to employees
+      const empsRef = collection(db, "users", ownerUid, "employees");
+      unsubEmps = onSnapshot(empsRef, (snap) => {
+        const emps: Employee[] = [];
+        snap.forEach(d => emps.push(d.data() as Employee));
+        setStaffEmployees(emps);
+      }, (err) => {
+        console.error(err);
+      });
+
+      // 3. Listen to attendance records
+      const attRef = collection(db, "users", ownerUid, "attendanceRecords");
+      unsubAtt = onSnapshot(attRef, (snap) => {
+        const recs: AttendanceRecord[] = [];
+        snap.forEach(d => recs.push(d.data() as AttendanceRecord));
+        setStaffAttendance(recs);
+      }, (err) => {
+        console.error(err);
+      });
+    };
+
+    const resolveAndListen = async () => {
+      try {
+        // First try to look up in shop_codes mapping
+        const mappingRef = doc(db, "shop_codes", staffShopId);
+        const mappingSnap = await getDoc(mappingRef);
+        if (mappingSnap.exists()) {
+          const ownerUid = mappingSnap.data().ownerUid;
+          if (ownerUid) {
+            setResolvedStaffOwnerUid(ownerUid);
+            localStorage.setItem("shiftmaster_resolved_owner_uid", ownerUid);
+            startListening(ownerUid);
+            return;
+          }
+        }
+
+        // Backward compatibility: If no shop_codes mapping exists, check if the code is a direct username
+        const directRef = doc(db, "users", staffShopId, "settings", "general");
+        const directSnap = await getDoc(directRef);
+        if (directSnap.exists()) {
+          setResolvedStaffOwnerUid(staffShopId);
+          localStorage.setItem("shiftmaster_resolved_owner_uid", staffShopId);
+          startListening(staffShopId);
+          return;
+        }
+
+        // If neither exists, error out
         setStaffShopError("ไม่พบรหัสร้านค้านี้ในระบบ กรุณาตรวจสอบอีกครั้ง");
         setStaffReady(false);
+        setStaffShopLoading(false);
+      } catch (err) {
+        console.error("Error resolving connection code:", err);
+        setStaffShopError("เกิดข้อผิดพลาดในการเชื่อมต่อรหัสร้านค้า");
+        setStaffReady(false);
+        setStaffShopLoading(false);
       }
-      setStaffShopLoading(false);
-    }, (err) => {
-      console.error(err);
-      setStaffShopError("รหัสร้านค้าไม่ถูกต้อง หรือคุณไม่มีสิทธิ์เข้าถึงข้อมูลในขณะนี้");
-      setStaffReady(false);
-      setStaffShopLoading(false);
-    });
+    };
 
-    // 2. Listen to employees
-    const empsRef = collection(db, "users", staffShopId, "employees");
-    const unsubEmps = onSnapshot(empsRef, (snap) => {
-      const emps: Employee[] = [];
-      snap.forEach(d => emps.push(d.data() as Employee));
-      setStaffEmployees(emps);
-    }, (err) => {
-      console.error(err);
-    });
-
-    // 3. Listen to attendance records
-    const attRef = collection(db, "users", staffShopId, "attendanceRecords");
-    const unsubAtt = onSnapshot(attRef, (snap) => {
-      const recs: AttendanceRecord[] = [];
-      snap.forEach(d => recs.push(d.data() as AttendanceRecord));
-      setStaffAttendance(recs);
-    }, (err) => {
-      console.error(err);
-    });
+    resolveAndListen();
 
     return () => {
-      unsubSettings();
-      unsubEmps();
-      unsubAtt();
+      if (unsubSettings) unsubSettings();
+      if (unsubEmps) unsubEmps();
+      if (unsubAtt) unsubAtt();
     };
   }, [staffShopId]);
 
@@ -145,8 +222,9 @@ export default function App() {
           return !p || JSON.stringify(p) !== JSON.stringify(n);
         });
 
+        const targetUid = resolvedStaffOwnerUid || staffShopId;
         addedOrModified.forEach((rec) => {
-          const recRef = doc(db, "users", staffShopId, "attendanceRecords", String(rec.id));
+          const recRef = doc(db, "users", targetUid, "attendanceRecords", String(rec.id));
           setDoc(recRef, rec).catch((err) => console.error("Error saving attendance record:", err));
         });
 
@@ -163,7 +241,10 @@ export default function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(false);
 
   // --- Admin Security Mode state ---
-  const [isAdminMode, setIsAdminMode] = useState<boolean>(false);
+  const [isAdminMode, setIsAdminMode] = useState<boolean>(() => {
+    const isEmp = localStorage.getItem("shiftmaster_employee_mode") === "true";
+    return !isEmp;
+  });
   const [showAdminUnlockModal, setShowAdminUnlockModal] = useState<boolean>(false);
   const [adminUnlockInput, setAdminUnlockInput] = useState<string>("");
   const [adminUnlockError, setAdminUnlockError] = useState<string | null>(null);
@@ -174,6 +255,11 @@ export default function App() {
   const [showClearSuccessModal, setShowClearSuccessModal] = useState<boolean>(false);
   const [copiedShopId, setCopiedShopId] = useState<boolean>(false);
 
+  // Custom states for exiting employee mode to avoid window.prompt/alert blocking in iframe
+  const [showExitEmployeeModeModal, setShowExitEmployeeModeModal] = useState<boolean>(false);
+  const [exitEmployeeModeInput, setExitEmployeeModeInput] = useState<string>("");
+  const [exitEmployeeModeError, setExitEmployeeModeError] = useState<string | null>(null);
+
   const handleTabClick = (tab: "stamp" | "employees" | "reports" | "settings") => {
     setIsSidebarOpen(false);
     if (tab === "stamp") {
@@ -181,7 +267,8 @@ export default function App() {
       setPinInput("");
       setSelectedEmpId("");
     } else {
-      if (isAdminMode) {
+      // If we are in Owner Dashboard (not employee mode), bypass any PIN verification
+      if (!employeeMode || isAdminMode) {
         setActiveTab(tab);
       } else {
         setPendingTab(tab);
@@ -208,7 +295,33 @@ export default function App() {
       setAdminUnlockError("รหัสผ่านผู้ดูแลระบบไม่ถูกต้อง กรุณาลองใหม่อีกครั้ง");
     }
   };
+
+  const handleVerifyExitEmployeeMode = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const correctPin = settings.adminPin || "9999";
+    if (exitEmployeeModeInput === correctPin) {
+      localStorage.removeItem("shiftmaster_employee_mode");
+      localStorage.removeItem("shiftmaster_staff_shop_id");
+      setEmployeeMode(false);
+      setStaffShopId("");
+      setLoginRole("select");
+      setShowExitEmployeeModeModal(false);
+      setExitEmployeeModeInput("");
+      setExitEmployeeModeError(null);
+    } else {
+      setExitEmployeeModeError("รหัสผ่านผู้ดูแลระบบไม่ถูกต้อง กรุณาลองใหม่อีกครั้ง");
+    }
+  };
   
+  // Automatically unlock Admin Mode if we are in Owner view (not Employee Mobile Mode)
+  useEffect(() => {
+    if (!employeeMode) {
+      setIsAdminMode(true);
+    } else {
+      setIsAdminMode(false);
+    }
+  }, [employeeMode]);
+
   // Real Wall Time Clock
   const [wallTime, setWallTime] = useState(new Date());
   useEffect(() => {
@@ -266,6 +379,7 @@ export default function App() {
   const [empFormAbsentDeduction, setEmpFormAbsentDeduction] = useState(500);
   const [empFormWorkDays, setEmpFormWorkDays] = useState<number[]>([1, 2, 3, 4, 5]); // Mon-Fri standard default
   const [empFormStartDate, setEmpFormStartDate] = useState("");
+  const [empFormPhotoUrl, setEmpFormPhotoUrl] = useState("");
 
   // Manual Log Corrector Modal (Manager can edit logs of any specific person)
   const [showLogEditorEmpId, setShowLogEditorEmpId] = useState<string | null>(null);
@@ -644,6 +758,7 @@ export default function App() {
     setEmpFormAbsentDeduction(500);
     setEmpFormWorkDays([1, 2, 3, 4, 5]);
     setEmpFormStartDate(getRealLocalDateString(new Date()));
+    setEmpFormPhotoUrl("");
   };
 
   const handleAddEmployee = (e: React.FormEvent) => {
@@ -665,7 +780,8 @@ export default function App() {
       isActive: true,
       avatarColor: color,
       createdAt: new Date().toISOString(),
-      startDate: empFormStartDate || getRealLocalDateString(new Date())
+      startDate: empFormStartDate || getRealLocalDateString(new Date()),
+      photoUrl: empFormPhotoUrl
     };
 
     setEmployees(prev => [...prev, newEmp]);
@@ -690,7 +806,8 @@ export default function App() {
           lateDeductionPerMinute: Number(empFormLateDeduction),
           absentDeductionPerDay: Number(empFormAbsentDeduction),
           workDays: empFormWorkDays,
-          startDate: empFormStartDate || emp.startDate || getRealLocalDateString(new Date(emp.createdAt))
+          startDate: empFormStartDate || emp.startDate || getRealLocalDateString(new Date(emp.createdAt)),
+          photoUrl: empFormPhotoUrl
         };
       }
       return emp;
@@ -713,6 +830,7 @@ export default function App() {
     setEmpFormAbsentDeduction(emp.absentDeductionPerDay);
     setEmpFormWorkDays(emp.workDays);
     setEmpFormStartDate(emp.startDate || getRealLocalDateString(new Date(emp.createdAt)));
+    setEmpFormPhotoUrl(emp.photoUrl || "");
   };
 
   const handleDeleteEmployee = (id: string, name: string) => {
@@ -854,6 +972,43 @@ export default function App() {
     exportToCSV(activeMonthPayroll, reportYear, reportMonth, settings.storeName || "Shop");
   };
 
+  const handleSaveNewShopId = async () => {
+    setChangeShopIdError(null);
+    setChangeShopIdSuccess(false);
+    
+    const targetCode = newShopIdInput.trim();
+    if (!targetCode) {
+      setChangeShopIdError("กรุณากรอกรหัสเชื่อมต่อใหม่");
+      return;
+    }
+    if (!/^[a-zA-Z0-9_]+$/.test(targetCode)) {
+      setChangeShopIdError("รหัสเชื่อมต่อต้องเป็นภาษาอังกฤษ ตัวเลข หรือขีดล่าง (_) เท่านั้น");
+      return;
+    }
+    if (targetCode.length < 4) {
+      setChangeShopIdError("รหัสเชื่อมต่อต้องมีความยาวอย่างน้อย 4 ตัวอักษร");
+      return;
+    }
+    if (targetCode === settings.connectionCode) {
+      setIsEditingShopId(false);
+      return;
+    }
+
+    setChangeShopIdLoading(true);
+    try {
+      if (changeShopCode) {
+        await changeShopCode(targetCode);
+        setChangeShopIdSuccess(true);
+        setIsEditingShopId(false);
+        setTimeout(() => setChangeShopIdSuccess(false), 5000);
+      }
+    } catch (err: any) {
+      setChangeShopIdError(err.message || "เกิดข้อผิดพลาดในการเปลี่ยนรหัสเชื่อมต่อ");
+    } finally {
+      setChangeShopIdLoading(false);
+    }
+  };
+
   if (!authResolved) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-100 text-slate-600 font-sans">
@@ -877,6 +1032,40 @@ export default function App() {
 
           <h2 className="text-2xl font-black mb-1 text-slate-900 text-center">ShiftMaster Pro</h2>
           <p className="text-slate-500 mb-8 text-xs text-center">ระบบลงเวลางานและคำนวณเงินเดือนพนักงานอัจฉริยะ</p>
+
+          {authError && (
+            <div className="mb-6 p-4 bg-rose-50 border border-rose-200 rounded-2xl text-left">
+              <div className="flex items-start gap-2.5">
+                <div className="p-1 bg-rose-100 text-rose-600 rounded-lg shrink-0 mt-0.5">
+                  <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                  </svg>
+                </div>
+                <div className="flex-1">
+                  <h4 className="text-xs font-bold text-rose-800">พบปัญหาในการเข้าสู่ระบบด้วย Google</h4>
+                  <p className="text-[11px] text-rose-600 mt-1 leading-relaxed whitespace-pre-wrap">{authError}</p>
+                </div>
+              </div>
+              <div className="mt-3 flex gap-2 justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(window.location.hostname);
+                  }}
+                  className="px-2.5 py-1 bg-white hover:bg-slate-50 text-slate-700 rounded-lg text-[10px] font-bold border border-slate-200 transition cursor-pointer"
+                >
+                  คัดลอกโดเมน
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAuthError(null)}
+                  className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[10px] font-bold transition cursor-pointer"
+                >
+                  รับทราบ
+                </button>
+              </div>
+            </div>
+          )}
 
           {loginRole === "select" && (
             <div className="space-y-3">
@@ -908,27 +1097,261 @@ export default function App() {
 
           {loginRole === "owner" && (
             <div className="space-y-4 text-left">
-              <h3 className="text-lg font-bold text-slate-900 mb-1 text-center">เข้าสู่ระบบเจ้าของร้าน</h3>
-              <p className="text-xs text-slate-500 mb-6 text-center">เพื่อเข้าจัดการพนักงาน คำนวณเบี้ยประ ค่าล่วงเวลา และเช็ครายรายงานยอดสรุป</p>
+              <h3 className="text-lg font-bold text-slate-900 text-center mb-1">
+                {ownerIsRegistering ? "ลงทะเบียนเจ้าของร้านใหม่" : "เข้าสู่ระบบเจ้าของร้าน"}
+              </h3>
+              <p className="text-xs text-slate-500 text-center mb-4 leading-relaxed">
+                {ownerIsRegistering 
+                  ? "ลงทะเบียนง่ายๆ เป็น Username และ Password เฉยๆ ได้เลย (ไม่ต้องใช้ Email!)" 
+                  : "เข้าสู่ระบบเพื่อจัดการข้อมูลพนักงาน คำนวณรายได้ ค่าล่วงเวลา และดูสรุป"}
+              </p>
 
-              <button 
-                type="button"
-                onClick={signInWithGoogle}
-                className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold py-3.5 px-4 rounded-2xl transition flex items-center justify-center gap-2.5 cursor-pointer shadow-lg shadow-slate-950/20"
+              {/* Instant Auto-Account Creation Card */}
+              <div className="p-4 bg-gradient-to-r from-indigo-50 to-purple-50 border border-indigo-100 rounded-2xl relative overflow-hidden shadow-xs mb-2">
+                <div className="absolute top-0 right-0 p-1.5 text-indigo-500/10 select-none pointer-events-none">
+                  <Zap className="w-12 h-12" />
+                </div>
+                <div className="relative">
+                  <div className="flex items-center gap-1.5 text-indigo-700 font-bold text-xs mb-1">
+                    <Zap className="w-3.5 h-3.5 fill-indigo-100" />
+                    <span>⚡️ เข้าใช้งานด่วนใน 1 วินาที! (แนะนำที่สุด)</span>
+                  </div>
+                  <p className="text-[10px] text-slate-500 mb-2.5 leading-relaxed">
+                    ระบบจะสุ่มสร้างบัญชีร้านค้าส่วนตัวของท่านบน Cloud ของ Firebase ให้ทันทีโดยไม่ต้องระบุอีเมล/รหัสผ่าน และใช้ฟีเจอร์ได้ครบถ้วนรวมถึงสแกน QR Code!
+                  </p>
+                  <button
+                    type="button"
+                    disabled={ownerAuthLoading}
+                    onClick={async () => {
+                      setOwnerLocalError(null);
+                      setOwnerSuccessMessage(null);
+                      setOwnerAuthLoading(true);
+                      try {
+                        // Generate a highly secure, scrambled, unguessable random string (alphanumeric, 16 chars) like standard Firebase UIDs
+                        const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+                        let randStr = "";
+                        for (let i = 0; i < 16; i++) {
+                          randStr += chars.charAt(Math.floor(Math.random() * chars.length));
+                        }
+                        const generatedUsername = randStr;
+                        const defaultPassword = `shift${randStr.substring(0, 8)}`;
+                        
+                        await signUpWithEmail(generatedUsername, defaultPassword);
+                        
+                        localStorage.setItem("shiftmaster_auto_password", defaultPassword);
+                        localStorage.setItem("shiftmaster_auto_username", generatedUsername);
+                      } catch (err: any) {
+                        setOwnerLocalError(err.message || "เกิดข้อผิดพลาดในการสร้างบัญชีด่วน");
+                      } finally {
+                        setOwnerAuthLoading(false);
+                      }
+                    }}
+                    className="w-full py-2.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-[11px] transition flex items-center justify-center gap-1.5 cursor-pointer shadow-sm disabled:opacity-50"
+                  >
+                    {ownerAuthLoading ? (
+                      <span className="flex items-center gap-1">
+                        <svg className="animate-spin h-3.5 w-3.5 text-white" fill="none" viewBox="0 0 24 24">
+                          <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                          <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
+                        </svg>
+                        กำลังสร้างบัญชีร้านค้า...
+                      </span>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                        <span>กดปุ่มนี้เพื่อสร้างร้านและเข้าใช้งานทันที</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center my-3">
+                <div className="flex-1 h-px bg-slate-200"></div>
+                <span className="px-2.5 text-[9px] text-slate-400 font-bold uppercase tracking-wider">หรือเข้าใช้ด้วยบัญชีของท่าน</span>
+                <div className="flex-1 h-px bg-slate-200"></div>
+              </div>
+
+              {/* Toggle Tab */}
+              <div className="grid grid-cols-2 p-1 bg-slate-100 rounded-xl mb-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOwnerIsRegistering(false);
+                    setOwnerLocalError(null);
+                    setOwnerSuccessMessage(null);
+                  }}
+                  className={`py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                    !ownerIsRegistering
+                      ? "bg-white text-slate-900 shadow-xs"
+                      : "text-slate-500 hover:text-slate-900"
+                  }`}
+                >
+                  เข้าสู่ระบบ
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOwnerIsRegistering(true);
+                    setOwnerLocalError(null);
+                    setOwnerSuccessMessage(null);
+                  }}
+                  className={`py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                    ownerIsRegistering
+                      ? "bg-white text-indigo-600 shadow-xs"
+                      : "text-slate-500 hover:text-indigo-600"
+                  }`}
+                >
+                  สมัครสมาชิกใหม่
+                </button>
+              </div>
+
+              {/* Local Error */}
+              {ownerLocalError && (
+                <div className="p-3 bg-red-50 border border-red-100 rounded-xl text-[11px] text-red-600 flex items-start gap-1.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span className="whitespace-pre-wrap">{ownerLocalError}</span>
+                </div>
+              )}
+
+              {/* Local Success Message */}
+              {ownerSuccessMessage && (
+                <div className="p-3 bg-emerald-50 border border-emerald-100 rounded-xl text-[11px] text-emerald-700 flex items-start gap-1.5">
+                  <div className="p-0.5 bg-emerald-100 text-emerald-600 rounded shrink-0">
+                    <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 13l4 4L19 7" />
+                    </svg>
+                  </div>
+                  <span>{ownerSuccessMessage}</span>
+                </div>
+              )}
+
+              {/* Form Fields */}
+              <form 
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setOwnerLocalError(null);
+
+                  if (!ownerEmail.trim()) {
+                    setOwnerLocalError("กรุณากรอกชื่อผู้ใช้งาน หรือ อีเมล");
+                    return;
+                  }
+                  if (!ownerPassword) {
+                    setOwnerLocalError("กรุณากรอกรหัสผ่าน");
+                    return;
+                  }
+                  if (ownerPassword.length < 6) {
+                    setOwnerLocalError("รหัสผ่านต้องมีความยาวอย่างน้อย 6 ตัวอักษร");
+                    return;
+                  }
+
+                  setOwnerAuthLoading(true);
+                  try {
+                    if (ownerIsRegistering) {
+                      await signUpWithEmail(ownerEmail.trim(), ownerPassword);
+                    } else {
+                      await signInWithEmail(ownerEmail.trim(), ownerPassword);
+                    }
+                  } catch (err: any) {
+                    setOwnerLocalError(err.message || "เกิดข้อผิดพลาดในการตรวจสอบสิทธิ์");
+                  } finally {
+                    setOwnerAuthLoading(false);
+                  }
+                }}
+                className="space-y-3.5"
               >
-                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
-                  <path fill="currentColor" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
-                  <path fill="currentColor" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
-                  <path fill="currentColor" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l3.66-2.85z"/>
-                  <path fill="currentColor" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.85c.87-2.6 3.3-4.53 6.16-4.53z"/>
-                </svg>
-                <span>เข้าสู่ระบบด้วย Google</span>
-              </button>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                    {ownerIsRegistering ? "ชื่อผู้ใช้งานที่ต้องการ (Username)" : "ชื่อผู้ใช้งาน (Username) หรือ อีเมล"}
+                  </label>
+                  <input
+                    type="text"
+                    placeholder={ownerIsRegistering ? "ตั้งชื่อผู้ใช้เป็นภาษาอังกฤษ เช่น somchai (ไม่ต้องใส่อีเมล)" : "เช่น somchai หรือ owner@mail.com"}
+                    value={ownerEmail}
+                    onChange={(e) => setOwnerEmail(e.target.value)}
+                    required
+                    className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-xs focus:outline-none focus:border-indigo-600 bg-slate-50 focus:bg-white"
+                  />
+                  {ownerIsRegistering && (
+                    <span className="text-[10px] text-indigo-600 font-semibold block mt-1">
+                      ✨ สมัครสมาชิกง่ายๆ ด้วย Username และ Password ไม่ต้องกรอกอีเมล!
+                    </span>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                    {ownerIsRegistering ? "รหัสผ่านที่ต้องการ (Password)" : "รหัสผ่าน (Password)"}
+                  </label>
+                  <input
+                    type="password"
+                    placeholder="รหัสผ่านอย่างน้อย 6 ตัวอักษร"
+                    value={ownerPassword}
+                    onChange={(e) => setOwnerPassword(e.target.value)}
+                    required
+                    minLength={6}
+                    className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-xs focus:outline-none focus:border-indigo-600 bg-slate-50 focus:bg-white"
+                  />
+                </div>
+
+                {!ownerIsRegistering && (
+                  <div className="flex justify-end -mt-2 mb-1.5">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setOwnerLocalError(null);
+                        setOwnerSuccessMessage(null);
+                        if (!ownerEmail.trim()) {
+                          setOwnerLocalError("กรุณากรอกชื่อผู้ใช้งานหรืออีเมลร้านค้าของคุณด้านบนก่อน แล้วจึงกดปุ่ม 'ลืมรหัสผ่าน?' เพื่อรับลิงก์รีเซ็ต");
+                          return;
+                        }
+                        setOwnerAuthLoading(true);
+                        try {
+                          await resetPasswordEmail(ownerEmail.trim());
+                          setOwnerSuccessMessage("ส่งลิงก์สำหรับตั้งรหัสผ่านใหม่เรียบร้อยแล้ว! (เฉพาะผู้ใช้งานที่ระบุเป็นอีเมลจริงเท่านั้น) กรุณาตรวจสอบกล่องข้อความของคุณ");
+                        } catch (err: any) {
+                          setOwnerLocalError(err.message || "เกิดข้อผิดพลาดในการส่งอีเมลรีเซ็ตรหัสผ่าน");
+                        } finally {
+                          setOwnerAuthLoading(false);
+                        }
+                      }}
+                      className="text-indigo-600 hover:text-indigo-700 hover:underline text-[10px] font-bold transition cursor-pointer"
+                    >
+                      ลืมรหัสผ่าน?
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={ownerAuthLoading}
+                  className={`w-full py-3 px-4 font-bold rounded-2xl text-xs transition flex items-center justify-center gap-2 cursor-pointer shadow-md ${
+                    ownerIsRegistering 
+                      ? "bg-indigo-600 hover:bg-indigo-700 text-white shadow-indigo-950/10" 
+                      : "bg-slate-900 hover:bg-slate-800 text-white shadow-slate-950/25"
+                  } disabled:opacity-50`}
+                >
+                  {ownerAuthLoading ? (
+                    <span className="flex items-center gap-1.5">
+                      <svg className="animate-spin h-4 w-4 text-white" fill="none" viewBox="0 0 24 24">
+                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
+                      </svg>
+                      กำลังดำเนินการ...
+                    </span>
+                  ) : (
+                    <span>{ownerIsRegistering ? "สมัครสมาชิกและเริ่มใช้งาน" : "เข้าสู่ระบบร้านค้า"}</span>
+                  )}
+                </button>
+              </form>
 
               <button 
                 type="button"
-                onClick={() => setLoginRole("select")}
-                className="w-full border border-slate-200 hover:bg-slate-50 text-slate-600 font-semibold py-3 px-4 rounded-xl text-xs transition cursor-pointer text-center"
+                onClick={() => {
+                  setLoginRole("select");
+                  setOwnerLocalError(null);
+                }}
+                className="w-full border border-slate-200 hover:bg-slate-50 text-slate-500 font-semibold py-2 px-4 rounded-xl text-xs transition cursor-pointer text-center"
               >
                 ย้อนกลับ
               </button>
@@ -1055,7 +1478,6 @@ export default function App() {
                   <Users className="w-5 h-5 opacity-80" />
                   <span>Staff Management</span>
                 </div>
-                {!isAdminMode && <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
               </button>
               <button
                 onClick={() => handleTabClick("reports")}
@@ -1067,7 +1489,6 @@ export default function App() {
                   <FileSpreadsheet className="w-5 h-5 opacity-80" />
                   <span>Payroll & OT</span>
                 </div>
-                {!isAdminMode && <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
               </button>
               <button
                 onClick={() => handleTabClick("settings")}
@@ -1079,7 +1500,6 @@ export default function App() {
                   <Settings className="w-5 h-5 opacity-80" />
                   <span>ตั้งค่าระบบ</span>
                 </div>
-                {!isAdminMode && <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />}
               </button>
             </>
           )}
@@ -1095,18 +1515,9 @@ export default function App() {
               
               <button 
                 onClick={() => {
-                  const pin = prompt("กรุณากรอกรหัสผ่านผู้ดูแล (Admin PIN) เพื่อออกจากโหมดพนักงาน:");
-                  if (pin === null) return;
-                  const correctPin = settings.adminPin || "9999";
-                  if (pin === correctPin) {
-                    localStorage.removeItem("shiftmaster_employee_mode");
-                    localStorage.removeItem("shiftmaster_staff_shop_id");
-                    setEmployeeMode(false);
-                    setStaffShopId("");
-                    setLoginRole("select");
-                  } else {
-                    alert("รหัสผ่านผู้ดูแลไม่ถูกต้อง!");
-                  }
+                  setExitEmployeeModeInput("");
+                  setExitEmployeeModeError(null);
+                  setShowExitEmployeeModeModal(true);
                 }}
                 className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-red-800 text-red-400 hover:text-white hover:bg-red-950 transition text-sm font-medium cursor-pointer"
               >
@@ -1118,66 +1529,65 @@ export default function App() {
             <>
               {/* User profile info */}
               {user && (
-                <div className="bg-slate-800/40 border border-slate-700/30 rounded-2xl p-3 flex items-center gap-3">
-                  {user.photoURL ? (
-                    <img 
-                      src={user.photoURL} 
-                      alt={user.displayName || "User"} 
-                      className="w-9 h-9 rounded-full border border-slate-700 select-none pointer-events-none" 
-                      referrerPolicy="no-referrer" 
-                    />
-                  ) : (
-                    <div className="w-9 h-9 rounded-full bg-slate-700 flex items-center justify-center font-bold text-xs text-indigo-400 select-none">
-                      {user.email?.charAt(0).toUpperCase() || "U"}
+                <div className="space-y-2">
+                  <div className="bg-slate-800/40 border border-slate-700/30 rounded-2xl p-3 flex items-center gap-3">
+                    {user.photoURL ? (
+                      <img 
+                        src={user.photoURL} 
+                        alt={user.displayName || "User"} 
+                        className="w-9 h-9 rounded-full border border-slate-700 select-none pointer-events-none" 
+                        referrerPolicy="no-referrer" 
+                      />
+                    ) : (
+                      <div className="w-9 h-9 rounded-full bg-slate-700 flex items-center justify-center font-bold text-xs text-indigo-400 select-none">
+                        {getDisplayUser(user.email).charAt(0).toUpperCase() || "U"}
+                      </div>
+                    )}
+                    <div className="flex flex-col min-w-0 text-left">
+                      <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-400 block">บัญชีปัจจุบัน</span>
+                      <span className="text-xs font-semibold text-slate-200 truncate block">{user.displayName || getDisplayUser(user.email)}</span>
+                      {!user.email?.endsWith("@shiftmaster.com") && (
+                        <span className="text-[10px] text-slate-400 truncate block">{user.email}</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Show credentials info if they logged in with auto account or custom username */}
+                  {user.email?.endsWith("@shiftmaster.com") && (
+                    <div className="bg-amber-500/10 border border-amber-500/15 rounded-2xl p-3 text-left">
+                      <div className="flex items-center gap-1 text-amber-400 font-bold text-xs mb-1">
+                        <Sparkles className="w-3.5 h-3.5 fill-amber-500/10 shrink-0" />
+                        <span>ข้อมูลบัญชีร้านค้าของท่าน</span>
+                      </div>
+                      <p className="text-[9px] text-slate-400 leading-relaxed">
+                        โปรดจำหรือบันทึกข้อมูลนี้เพื่อใช้ในการเข้าสู่ระบบครั้งถัดไป:
+                      </p>
+                      <div className="mt-1.5 space-y-1 bg-slate-900/50 p-2 rounded-xl border border-slate-700/30 select-all font-mono text-[9px]">
+                        <div className="text-slate-300">ชื่อผู้ใช้ (Username): <span className="text-indigo-300 font-bold">{getDisplayUser(user.email)}</span></div>
+                        {localStorage.getItem("shiftmaster_auto_password") && localStorage.getItem("shiftmaster_auto_username") === getDisplayUser(user.email) && (
+                          <div className="text-slate-300">รหัสผ่าน (Password): <span className="text-emerald-400 font-bold">{localStorage.getItem("shiftmaster_auto_password")}</span></div>
+                        )}
+                      </div>
                     </div>
                   )}
-                  <div className="flex flex-col min-w-0 text-left">
-                    <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-400 block">บัญชีปัจจุบัน</span>
-                    <span className="text-xs font-semibold text-slate-200 truncate block">{user.displayName || "ผู้ใช้ระบบ"}</span>
-                    <span className="text-[10px] text-slate-400 truncate block">{user.email}</span>
-                  </div>
                 </div>
               )}
 
-              {/* Admin mode toggle indicator */}
-              <div className="bg-slate-800/80 border border-slate-700/50 rounded-2xl p-4 flex flex-col gap-2.5">
+              {/* Admin mode toggle indicator replaced with static Owner Status badge */}
+              <div className="bg-slate-800/80 border border-slate-700/50 rounded-2xl p-4 flex flex-col gap-1.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-400">สถานะแผงควบคุม</span>
-                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                    isAdminMode ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20" : "bg-amber-500/10 text-amber-400 border border-amber-500/20"
-                  }`}>
-                    {isAdminMode ? "ADMIN MODE" : "EMPLOYEE MODE"}
+                  <span className="text-[11px] uppercase tracking-wider font-semibold text-slate-400">สิทธิ์การใช้งาน</span>
+                  <span className="px-2.5 py-0.5 rounded text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                    OWNER (FULL)
                   </span>
                 </div>
-                {isAdminMode ? (
-                  <button 
-                    onClick={() => {
-                      setIsAdminMode(false);
-                      setActiveTab("stamp");
-                    }}
-                    className="w-full bg-slate-700 hover:bg-slate-600 hover:text-white text-slate-300 font-bold py-2 rounded-xl transition text-xs flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>ล็อคแผงควบคุม (Lock)</span>
-                  </button>
-                ) : (
-                  <button 
-                    onClick={() => {
-                      setPendingTab("stamp");
-                      setAdminUnlockInput("");
-                      setAdminUnlockError(null);
-                      setShowAdminUnlockModal(true);
-                    }}
-                    className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 rounded-xl transition text-xs flex items-center justify-center gap-1.5 shadow-md shadow-indigo-900/50 cursor-pointer"
-                  >
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>ปลดล็อคผู้ดูแล (Unlock)</span>
-                  </button>
-                )}
+                <p className="text-[10px] text-slate-400 text-left">
+                  เข้าถึงทุกฟังก์ชันได้ทันทีโดยไม่ต้องระบุรหัสผ่านซ้ำอีก
+                </p>
               </div>
 
               <button 
-                onClick={() => auth.signOut()}
+                onClick={() => signOut()}
                 className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-700 text-slate-400 hover:text-white hover:bg-slate-800 transition text-sm font-medium cursor-pointer"
               >
                 ออกจากระบบ
@@ -1217,13 +1627,13 @@ export default function App() {
                   />
                 ) : (
                   <div className="w-8 h-8 rounded-xl bg-indigo-500 text-white flex items-center justify-center font-bold text-sm">
-                    {user.email?.charAt(0).toUpperCase() || "U"}
+                    {getDisplayUser(user.email).charAt(0).toUpperCase() || "U"}
                   </div>
                 )}
                 <div className="flex flex-col text-left min-w-0">
                   <span className="text-[9px] font-bold text-slate-400 uppercase tracking-wider leading-none mb-0.5">ผู้ใช้ปัจจุบัน</span>
                   <span className="text-xs font-bold text-slate-700 truncate max-w-[120px] sm:max-w-[180px] leading-tight">
-                    {user.displayName || user.email}
+                    {user.displayName || getDisplayUser(user.email)}
                   </span>
                 </div>
               </div>
@@ -1363,9 +1773,13 @@ export default function App() {
                         >
                           {/* Compact Avatar with Pulse status dot */}
                           <div className="relative shrink-0">
-                            <div className={`w-8 h-8 rounded-lg text-white font-bold text-xs flex items-center justify-center ${emp.avatarColor} shadow-inner transition-transform duration-300 group-hover:scale-105`}>
-                              {emp.name.substring(0, 2)}
-                            </div>
+                            {emp.photoUrl ? (
+                              <img src={emp.photoUrl} alt={emp.name} className="w-8 h-8 rounded-lg object-cover shadow-inner transition-transform duration-300 group-hover:scale-105" referrerPolicy="no-referrer" />
+                            ) : (
+                              <div className={`w-8 h-8 rounded-lg text-white font-bold text-xs flex items-center justify-center ${emp.avatarColor} shadow-inner transition-transform duration-300 group-hover:scale-105`}>
+                                {emp.name.substring(0, 2)}
+                              </div>
+                            )}
                             <span className="absolute -bottom-0.5 -right-0.5 flex h-2 w-2">
                               {pulseClass && (
                                 <span className={`absolute inline-flex h-full w-full rounded-full opacity-75 ${pulseClass} ${statusColor}`}></span>
@@ -1405,9 +1819,13 @@ export default function App() {
                         {/* Selector Header Bar */}
                         <div className="flex items-center justify-between bg-slate-50 px-4 py-3 rounded-2xl border border-slate-100 mb-4 animate-slideDown">
                           <div className="flex items-center gap-3">
-                            <div className={`w-10 h-10 rounded-xl text-white font-bold flex items-center justify-center ${activeEmp.avatarColor}`}>
-                              {activeEmp.name.substring(0, 2)}
-                            </div>
+                            {activeEmp.photoUrl ? (
+                              <img src={activeEmp.photoUrl} alt={activeEmp.name} className="w-10 h-10 rounded-xl object-cover shadow-inner" referrerPolicy="no-referrer" />
+                            ) : (
+                              <div className={`w-10 h-10 rounded-xl text-white font-bold flex items-center justify-center ${activeEmp.avatarColor}`}>
+                                {activeEmp.name.substring(0, 2)}
+                              </div>
+                            )}
                             <div>
                               <h4 className="font-bold text-sm text-slate-900">กำลังเลือก: {activeEmp.name}</h4>
                               <p className="text-[10px] text-slate-500">{activeEmp.role} | PIN เพื่อยืนยันตัวตน</p>
@@ -1734,9 +2152,13 @@ export default function App() {
                     {/* Header line of card */}
                     <div className="flex items-start justify-between">
                       <div className="flex items-center gap-3">
-                        <div className={`w-12 h-12 rounded-xl text-white font-bold text-md flex items-center justify-center ${emp.avatarColor} shadow-inner`}>
-                          {emp.name.substring(0, 2)}
-                        </div>
+                        {emp.photoUrl ? (
+                          <img src={emp.photoUrl} alt={emp.name} className="w-12 h-12 rounded-xl object-cover shadow-inner" referrerPolicy="no-referrer" />
+                        ) : (
+                          <div className={`w-12 h-12 rounded-xl text-white font-bold text-md flex items-center justify-center ${emp.avatarColor} shadow-inner`}>
+                            {emp.name.substring(0, 2)}
+                          </div>
+                        )}
                         <div>
                           <h3 className="font-bold text-slate-900 text-md">{emp.name}</h3>
                           <p className="text-xs text-slate-500 font-semibold">{emp.role}</p>
@@ -1761,10 +2183,12 @@ export default function App() {
                           {emp.baseSalary.toLocaleString()} บาท {emp.salaryType === "monthly" ? "/ เดือน" : "/ วัน"}
                         </span>
                       </div>
-                      <div className="flex justify-between">
-                        <span className="text-slate-500">⏱️ อัตราโอทีปัดเศษ:</span>
-                        <span className="font-bold text-slate-900">{emp.otRatePerHour} บาท / ชั่วโมง</span>
-                      </div>
+                      {settings.enableOT !== false && (
+                        <div className="flex justify-between">
+                          <span className="text-slate-500">⏱️ อัตราโอทีปัดเศษ:</span>
+                          <span className="font-bold text-slate-900">{emp.otRatePerHour} บาท / ชั่วโมง</span>
+                        </div>
+                      )}
                       <div className="flex justify-between">
                         <span className="text-slate-500">🛑 ค่าปรับเข้างานสาย:</span>
                         <span className="font-bold text-red-600">{emp.lateDeductionPerMinute} บาท / นาที</span>
@@ -1794,6 +2218,47 @@ export default function App() {
                         </div>
                       </div>
                     </div>
+
+                    {/* ยอดวันลาประจำปี (Annual Leaves) */}
+                    {(() => {
+                      const currentYearStr = new Date().getFullYear().toString();
+                      const empYearLogs = attendance.filter(log => log.employeeId === emp.id && log.date.startsWith(currentYearStr));
+                      
+                      const sickUsed = empYearLogs.filter(log => log.status === "sick_leave").length;
+                      const personalUsed = empYearLogs.filter(log => log.status === "personal_leave").length;
+                      const vacationUsed = empYearLogs.filter(log => log.status === "vacation_leave").length;
+                      
+                      const sickMax = settings.maxSickLeavePerYear ?? 30;
+                      const personalMax = settings.maxPersonalLeavePerYear ?? 6;
+                      const vacationMax = settings.maxVacationLeavePerYear ?? 6;
+                      
+                      const sickLeft = Math.max(0, sickMax - sickUsed);
+                      const personalLeft = Math.max(0, personalMax - personalUsed);
+                      const vacationLeft = Math.max(0, vacationMax - vacationUsed);
+
+                      return (
+                        <div className="mt-4 pt-4 border-t border-slate-100 space-y-2 text-left">
+                          <span className="text-[10px] uppercase tracking-wider font-bold text-slate-500 block">📊 สถิติวันลาปีนี้ ({new Date().getFullYear() + 543}):</span>
+                          <div className="grid grid-cols-3 gap-1.5 text-center">
+                            <div className="bg-blue-50/40 border border-blue-100/60 rounded-xl p-1.5">
+                              <div className="text-[9px] font-bold text-blue-800">🤒 ป่วย</div>
+                              <div className="text-xs font-bold text-blue-600 mt-0.5">{sickUsed} / {sickMax}</div>
+                              <div className="text-[8px] text-blue-500 font-medium">เหลือ {sickLeft}</div>
+                            </div>
+                            <div className="bg-indigo-50/40 border border-indigo-100/60 rounded-xl p-1.5">
+                              <div className="text-[9px] font-bold text-indigo-800">💼 กิจ</div>
+                              <div className="text-xs font-bold text-indigo-600 mt-0.5">{personalUsed} / {personalMax}</div>
+                              <div className="text-[8px] text-indigo-500 font-medium">เหลือ {personalLeft}</div>
+                            </div>
+                            <div className="bg-teal-50/40 border border-teal-100/60 rounded-xl p-1.5">
+                              <div className="text-[9px] font-bold text-teal-800">🌴 พักร้อน</div>
+                              <div className="text-xs font-bold text-teal-600 mt-0.5">{vacationUsed} / {vacationMax}</div>
+                              <div className="text-[8px] text-teal-500 font-medium">เหลือ {vacationLeft}</div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {/* Start Date, Tenure, and Expandable Attendance History */}
                     <div className="mt-4 pt-4 border-t border-slate-100 space-y-3">
@@ -1960,6 +2425,100 @@ export default function App() {
 
               <form onSubmit={handleAddEmployee} className="space-y-4">
                 
+                {/* Profile Photo Upload Section */}
+                <div className="flex flex-col sm:flex-row items-center gap-4 bg-slate-50 p-3 rounded-2xl border border-slate-100">
+                  <div className="relative group w-20 h-20 rounded-full overflow-hidden border-2 border-indigo-200 bg-white flex items-center justify-center shrink-0 shadow-sm">
+                    {empFormPhotoUrl ? (
+                      <img src={empFormPhotoUrl} alt="Employee Preview" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                    ) : (
+                      <div className="text-slate-400 flex flex-col items-center">
+                        <span className="text-2xl">👤</span>
+                      </div>
+                    )}
+                    <label className="absolute inset-0 bg-black/40 text-white text-[10px] font-bold flex items-center justify-center opacity-0 group-hover:opacity-100 transition cursor-pointer">
+                      อัพโหลด
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = (event) => {
+                            const img = new Image();
+                            img.onload = () => {
+                              const canvas = document.createElement("canvas");
+                              const size = 150;
+                              canvas.width = size;
+                              canvas.height = size;
+                              const ctx = canvas.getContext("2d");
+                              if (ctx) {
+                                const minDim = Math.min(img.width, img.height);
+                                const sx = (img.width - minDim) / 2;
+                                const sy = (img.height - minDim) / 2;
+                                ctx.drawImage(img, sx, sy, minDim, minDim, 0, 0, size, size);
+                                const compressedBase64 = canvas.toDataURL("image/jpeg", 0.7);
+                                setEmpFormPhotoUrl(compressedBase64);
+                              }
+                            };
+                            img.src = event.target?.result as string;
+                          };
+                          reader.readAsDataURL(file);
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <div className="flex-1 text-center sm:text-left">
+                    <div className="text-xs font-bold text-slate-700">รูปถ่ายพนักงาน (Employee Photo)</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">ใช้อัปโหลดรูปภาพใบหน้าเพื่อใช้สำหรับหน้าลงเวลาและหน้าสรุป</div>
+                    <div className="flex flex-wrap gap-2 mt-2 justify-center sm:justify-start">
+                      <label className="bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold px-3 py-1.5 rounded-lg transition cursor-pointer">
+                        เลือกรูปภาพ
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (!file) return;
+                            const reader = new FileReader();
+                            reader.onload = (event) => {
+                              const img = new Image();
+                              img.onload = () => {
+                                const canvas = document.createElement("canvas");
+                                const size = 150;
+                                canvas.width = size;
+                                canvas.height = size;
+                                const ctx = canvas.getContext("2d");
+                                if (ctx) {
+                                  const minDim = Math.min(img.width, img.height);
+                                  const sx = (img.width - minDim) / 2;
+                                  const sy = (img.height - minDim) / 2;
+                                  ctx.drawImage(img, sx, sy, minDim, minDim, 0, 0, size, size);
+                                  const compressedBase64 = canvas.toDataURL("image/jpeg", 0.7);
+                                  setEmpFormPhotoUrl(compressedBase64);
+                                }
+                              };
+                              img.src = event.target?.result as string;
+                            };
+                            reader.readAsDataURL(file);
+                          }}
+                        />
+                      </label>
+                      {empFormPhotoUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setEmpFormPhotoUrl("")}
+                          className="bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-600 text-[10px] font-bold px-3 py-1.5 rounded-lg transition cursor-pointer"
+                        >
+                          ลบรูปออก
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
                 {/* Visual Fields groups */}
                 <div className="grid grid-cols-2 gap-4">
                   <div>
@@ -2039,13 +2598,16 @@ export default function App() {
                     />
                   </div>
                   <div>
-                    <label className="block text-[10px] font-bold text-slate-500 mb-1">ค่าโอที (บาท / ชม.)</label>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                      ค่าโอที (บาท / ชม.) {settings.enableOT === false && <span className="text-red-500">(ปิดใช้งาน)</span>}
+                    </label>
                     <input 
                       type="number"
                       required
                       min={0}
-                      className="w-full border border-slate-300 rounded-lg px-2 text-center py-1.5 text-xs focus:outline-none focus:border-indigo-500 bg-white"
-                      value={empFormOtRate}
+                      disabled={settings.enableOT === false}
+                      className={`w-full border border-slate-300 rounded-lg px-2 text-center py-1.5 text-xs focus:outline-none focus:border-indigo-500 ${settings.enableOT === false ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-white'}`}
+                      value={settings.enableOT === false ? 0 : empFormOtRate}
                       onChange={(e) => setEmpFormOtRate(Number(e.target.value))}
                     />
                   </div>
@@ -2132,6 +2694,100 @@ export default function App() {
 
               <form onSubmit={handleSaveEditEmployee} className="space-y-4">
                 
+                {/* Profile Photo Upload Section */}
+                <div className="flex flex-col sm:flex-row items-center gap-4 bg-slate-50 p-3 rounded-2xl border border-slate-100">
+                  <div className="relative group w-20 h-20 rounded-full overflow-hidden border-2 border-sky-200 bg-white flex items-center justify-center shrink-0 shadow-sm">
+                    {empFormPhotoUrl ? (
+                      <img src={empFormPhotoUrl} alt="Employee Preview" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                    ) : (
+                      <div className="text-slate-400 flex flex-col items-center">
+                        <span className="text-2xl">👤</span>
+                      </div>
+                    )}
+                    <label className="absolute inset-0 bg-black/40 text-white text-[10px] font-bold flex items-center justify-center opacity-0 group-hover:opacity-100 transition cursor-pointer">
+                      อัพโหลด
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = (event) => {
+                            const img = new Image();
+                            img.onload = () => {
+                              const canvas = document.createElement("canvas");
+                              const size = 150;
+                              canvas.width = size;
+                              canvas.height = size;
+                              const ctx = canvas.getContext("2d");
+                              if (ctx) {
+                                const minDim = Math.min(img.width, img.height);
+                                const sx = (img.width - minDim) / 2;
+                                const sy = (img.height - minDim) / 2;
+                                ctx.drawImage(img, sx, sy, minDim, minDim, 0, 0, size, size);
+                                const compressedBase64 = canvas.toDataURL("image/jpeg", 0.7);
+                                setEmpFormPhotoUrl(compressedBase64);
+                              }
+                            };
+                            img.src = event.target?.result as string;
+                          };
+                          reader.readAsDataURL(file);
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <div className="flex-1 text-center sm:text-left">
+                    <div className="text-xs font-bold text-slate-700">รูปถ่ายพนักงาน (Employee Photo)</div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">ใช้อัปโหลดรูปภาพใบหน้าเพื่อใช้สำหรับหน้าลงเวลาและหน้าสรุป</div>
+                    <div className="flex flex-wrap gap-2 mt-2 justify-center sm:justify-start">
+                      <label className="bg-sky-600 hover:bg-sky-700 text-white text-[10px] font-bold px-3 py-1.5 rounded-lg transition cursor-pointer">
+                        เลือกรูปภาพ
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (!file) return;
+                            const reader = new FileReader();
+                            reader.onload = (event) => {
+                              const img = new Image();
+                              img.onload = () => {
+                                const canvas = document.createElement("canvas");
+                                const size = 150;
+                                canvas.width = size;
+                                canvas.height = size;
+                                const ctx = canvas.getContext("2d");
+                                if (ctx) {
+                                  const minDim = Math.min(img.width, img.height);
+                                  const sx = (img.width - minDim) / 2;
+                                  const sy = (img.height - minDim) / 2;
+                                  ctx.drawImage(img, sx, sy, minDim, minDim, 0, 0, size, size);
+                                  const compressedBase64 = canvas.toDataURL("image/jpeg", 0.7);
+                                  setEmpFormPhotoUrl(compressedBase64);
+                                }
+                              };
+                              img.src = event.target?.result as string;
+                            };
+                            reader.readAsDataURL(file);
+                          }}
+                        />
+                      </label>
+                      {empFormPhotoUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setEmpFormPhotoUrl("")}
+                          className="bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-600 text-[10px] font-bold px-3 py-1.5 rounded-lg transition cursor-pointer"
+                        >
+                          ลบรูปออก
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
                 {/* Visual Fields groups */}
                 <div className="grid grid-cols-2 gap-4">
                   <div>
@@ -2209,13 +2865,16 @@ export default function App() {
                     />
                   </div>
                   <div>
-                    <label className="block text-[10px] font-bold text-slate-500 mb-1">ค่าโอที (บาท / ชม.)</label>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-1">
+                      ค่าโอที (บาท / ชม.) {settings.enableOT === false && <span className="text-red-500">(ปิดใช้งาน)</span>}
+                    </label>
                     <input 
                       type="number"
                       required
                       min={0}
-                      className="w-full border border-slate-300 rounded-lg px-2 text-center py-1.5 text-xs focus:outline-none focus:border-sky-500 bg-white"
-                      value={empFormOtRate}
+                      disabled={settings.enableOT === false}
+                      className={`w-full border border-slate-300 rounded-lg px-2 text-center py-1.5 text-xs focus:outline-none focus:border-sky-500 ${settings.enableOT === false ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-white'}`}
+                      value={settings.enableOT === false ? 0 : empFormOtRate}
                       onChange={(e) => setEmpFormOtRate(Number(e.target.value))}
                     />
                   </div>
@@ -2353,23 +3012,27 @@ export default function App() {
               </div>
 
               {/* Visual Mini Metrics Cards Panel */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mt-6 pt-6 border-t border-slate-100">
+              <div className={`grid grid-cols-2 ${settings.enableOT !== false ? 'lg:grid-cols-4' : 'lg:grid-cols-2'} gap-4 mt-6 pt-6 border-t border-slate-100`}>
                 <div className="bg-slate-50 border border-slate-100 p-4 rounded-2xl">
                   <span className="text-[10px] text-zinc-400 font-bold block mb-1 uppercase tracking-wider">งบสุทธิกำลังจ่าย (Total Payroll)</span>
                   <span className="text-xl md:text-2xl font-bold text-slate-800">{summaryTotalSalaryBudget.toLocaleString()} <span className="text-xs font-medium">บาท</span></span>
                 </div>
-                <div className="bg-emerald-50/40 border border-indigo-100/50 p-4 rounded-2xl">
-                  <span className="text-[10px] text-emerald-500 font-bold block mb-1 uppercase tracking-wider">มูลค่าล่วงเวลาสะสม (Total OT Paid)</span>
-                  <span className="text-xl md:text-2xl font-bold text-emerald-750">{summaryTotalOtPay.toLocaleString()} <span className="text-xs font-medium">บาท</span></span>
-                </div>
+                {settings.enableOT !== false && (
+                  <div className="bg-emerald-50/40 border border-indigo-100/50 p-4 rounded-2xl">
+                    <span className="text-[10px] text-emerald-500 font-bold block mb-1 uppercase tracking-wider">มูลค่าล่วงเวลาสะสม (Total OT Paid)</span>
+                    <span className="text-xl md:text-2xl font-bold text-emerald-750">{summaryTotalOtPay.toLocaleString()} <span className="text-xs font-medium">บาท</span></span>
+                  </div>
+                )}
                 <div className="bg-red-50/40 border border-red-100/50 p-4 rounded-2xl">
                   <span className="text-[10px] text-red-500 font-bold block mb-1 uppercase tracking-wider">ค่าปรับหักมาสายรวม (Late Deductions)</span>
                   <span className="text-xl md:text-2xl font-bold text-red-750">{summaryTotalFines.toLocaleString()} <span className="text-xs font-medium">บาท</span></span>
                 </div>
-                <div className="bg-amber-50/40 border border-amber-100/50 p-4 rounded-2xl">
-                  <span className="text-[10px] text-amber-500 font-bold block mb-1 uppercase tracking-wider">ชั่วโมงล่วงเวลาทั้งหมด (Accumulated OT)</span>
-                  <span className="text-xl md:text-2xl font-bold text-amber-700">{summaryTotalOTHours} <span className="text-xs font-medium">ชั่วโมง</span></span>
-                </div>
+                {settings.enableOT !== false && (
+                  <div className="bg-amber-50/40 border border-amber-100/50 p-4 rounded-2xl">
+                    <span className="text-[10px] text-amber-500 font-bold block mb-1 uppercase tracking-wider">ชั่วโมงล่วงเวลาทั้งหมด (Accumulated OT)</span>
+                    <span className="text-xl md:text-2xl font-bold text-amber-700">{summaryTotalOTHours} <span className="text-xs font-medium">ชั่วโมง</span></span>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -2388,9 +3051,9 @@ export default function App() {
                       <th className="p-4">ประเภท</th>
                       <th className="p-4 text-center">วันมาคุม / ต้องมา</th>
                       <th className="p-4 text-center">สาย (ครั้ง)</th>
-                      <th className="p-4 text-center">โอที (ชม.)</th>
+                      {settings.enableOT !== false && <th className="p-4 text-center">โอที (ชม.)</th>}
                       <th className="p-4 text-right">รายจ่ายพื้นฐาน</th>
-                      <th className="p-4 text-right text-indigo-600">ค่าโอที</th>
+                      {settings.enableOT !== false && <th className="p-4 text-right text-indigo-600">ค่าโอที</th>}
                       <th className="p-4 text-right text-red-500">เงินหักทั้งหมด</th>
                       <th className="p-4 text-right">ยอดรับสุทธิ (Net)</th>
                       <th className="p-4 text-center">ตารางย่อย / แก้ไข</th>
@@ -2432,15 +3095,19 @@ export default function App() {
                               <span className="text-red-500 font-bold">{p.lateDays} ครั้ง</span>
                             ) : "0"}
                           </td>
-                          <td className="p-4 text-center font-mono text-amber-700 font-bold">
-                            {p.otHours > 0 ? `${p.otHours} ชม.` : "-"}
-                          </td>
+                          {settings.enableOT !== false && (
+                            <td className="p-4 text-center font-mono text-amber-700 font-bold">
+                              {p.otHours > 0 ? `${p.otHours} ชม.` : "-"}
+                            </td>
+                          )}
                           <td className="p-4 text-right font-mono">
                             {p.baseEarnings.toLocaleString()} บ.
                           </td>
-                          <td className="p-4 text-right text-indigo-600 font-mono font-bold">
-                            {p.otEarnings > 0 ? `+${p.otEarnings.toLocaleString()}` : "0"} บ.
-                          </td>
+                          {settings.enableOT !== false && (
+                            <td className="p-4 text-right text-indigo-600 font-mono font-bold">
+                              {p.otEarnings > 0 ? `+${p.otEarnings.toLocaleString()}` : "0"} บ.
+                            </td>
+                          )}
                           <td className="p-4 text-right text-red-500 font-mono">
                             {p.totalDeductions > 0 ? `-${p.totalDeductions.toLocaleString()}` : "0"} บ.
                           </td>
@@ -2488,9 +3155,13 @@ export default function App() {
                 {/* Drawer Header */}
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center pb-4 border-b border-slate-100 mb-4 gap-4 flex-shrink-0">
                   <div className="flex items-center gap-3">
-                    <div className={`w-10 h-10 rounded-xl text-white font-bold flex items-center justify-center ${emp.avatarColor}`}>
-                      {emp.name.substring(0, 2)}
-                    </div>
+                    {emp.photoUrl ? (
+                      <img src={emp.photoUrl} alt={emp.name} className="w-10 h-10 rounded-xl object-cover shadow-inner" referrerPolicy="no-referrer" />
+                    ) : (
+                      <div className={`w-10 h-10 rounded-xl text-white font-bold flex items-center justify-center ${emp.avatarColor}`}>
+                        {emp.name.substring(0, 2)}
+                      </div>
+                    )}
                     <div>
                       <h3 className="font-bold text-sm md:text-md text-slate-900">ข้อมูลและเวลาทำงานส่วนบุคคล: {emp.name}</h3>
                       <p className="text-[11px] text-slate-500">
@@ -2562,7 +3233,7 @@ export default function App() {
                     }`}
                   >
                     <Calendar className="w-4 h-4" />
-                    <span>เวลาทำงานรายวัน (${monthTextThai})</span>
+                    <span>เวลาทำงานรายวัน ({monthTextThai})</span>
                   </button>
                 </div>
 
@@ -2573,7 +3244,7 @@ export default function App() {
                     <div className="space-y-5 animate-fadeIn">
                       
                       {/* Bento-style stats cards */}
-                      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                      <div className={`grid grid-cols-2 ${settings.enableOT !== false ? 'md:grid-cols-4' : 'md:grid-cols-3'} gap-3`}>
                         <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/40 text-left">
                           <span className="text-[10px] uppercase font-bold text-slate-400 block mb-1">ฐานค่าจ้างหลัก</span>
                           <span className="text-md font-bold text-slate-950 font-mono">
@@ -2594,15 +3265,17 @@ export default function App() {
                           </span>
                         </div>
 
-                        <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/40 text-left">
-                          <span className="text-[10px] uppercase font-bold text-slate-400 block mb-1">ค่าโอทีสะสม (OT)</span>
-                          <span className="text-md font-bold text-indigo-600 font-mono">
-                            {payroll.otEarnings.toLocaleString()} บาท
-                          </span>
-                          <span className="text-[10px] text-indigo-500 block mt-0.5">
-                            สะสม {payroll.otHours} ชั่วโมง
-                          </span>
-                        </div>
+                        {settings.enableOT !== false && (
+                          <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/40 text-left">
+                            <span className="text-[10px] uppercase font-bold text-slate-400 block mb-1">ค่าโอทีสะสม (OT)</span>
+                            <span className="text-md font-bold text-indigo-600 font-mono">
+                              {payroll.otEarnings.toLocaleString()} บาท
+                            </span>
+                            <span className="text-[10px] text-indigo-500 block mt-0.5">
+                              สะสม {payroll.otHours} ชั่วโมง
+                            </span>
+                          </div>
+                        )}
 
                         <div className="bg-emerald-50 rounded-2xl p-4 border border-emerald-100/50 text-left">
                           <span className="text-[10px] uppercase font-bold text-emerald-700/80 block mb-1">ยอดรับสุทธิโดยประมาณ</span>
@@ -2672,12 +3345,12 @@ export default function App() {
                               <div>
                                 <div className="flex justify-between text-[11px] mb-1">
                                   <span className="text-slate-500 font-medium">🤒 ลาป่วย (Sick Leave)</span>
-                                  <span className="font-bold text-slate-700">{payroll.sickLeaveDays} / {emp.sickLeaveQuota} วัน</span>
+                                  <span className="font-bold text-slate-700">{payroll.sickLeaveDays} / {settings.maxSickLeavePerYear ?? 30} วัน</span>
                                 </div>
                                 <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
                                   <div 
                                     className="bg-blue-500 h-full rounded-full transition-all duration-500"
-                                    style={{ width: `${Math.min(100, (payroll.sickLeaveDays / Math.max(1, emp.sickLeaveQuota)) * 100)}%` }}
+                                    style={{ width: `${Math.min(100, (payroll.sickLeaveDays / Math.max(1, settings.maxSickLeavePerYear ?? 30)) * 100)}%` }}
                                   ></div>
                                 </div>
                               </div>
@@ -2686,12 +3359,12 @@ export default function App() {
                               <div>
                                 <div className="flex justify-between text-[11px] mb-1">
                                   <span className="text-slate-500 font-medium">💼 ลากิจ (Personal Leave)</span>
-                                  <span className="font-bold text-slate-700">{payroll.personalLeaveDays} / {emp.personalLeaveQuota} วัน</span>
+                                  <span className="font-bold text-slate-700">{payroll.personalLeaveDays} / {settings.maxPersonalLeavePerYear ?? 6} วัน</span>
                                 </div>
                                 <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
                                   <div 
                                     className="bg-indigo-500 h-full rounded-full transition-all duration-500"
-                                    style={{ width: `${Math.min(100, (payroll.personalLeaveDays / Math.max(1, emp.personalLeaveQuota)) * 100)}%` }}
+                                    style={{ width: `${Math.min(100, (payroll.personalLeaveDays / Math.max(1, settings.maxPersonalLeavePerYear ?? 6)) * 100)}%` }}
                                   ></div>
                                 </div>
                               </div>
@@ -2700,12 +3373,12 @@ export default function App() {
                               <div>
                                 <div className="flex justify-between text-[11px] mb-1">
                                   <span className="text-slate-500 font-medium">🌴 ลาพักร้อน (Vacation Leave)</span>
-                                  <span className="font-bold text-slate-700">{payroll.vacationLeaveDays} / {emp.vacationLeaveQuota} วัน</span>
+                                  <span className="font-bold text-slate-700">{payroll.vacationLeaveDays} / {settings.maxVacationLeavePerYear ?? 6} วัน</span>
                                 </div>
                                 <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
                                   <div 
                                     className="bg-teal-500 h-full rounded-full transition-all duration-500"
-                                    style={{ width: `${Math.min(100, (payroll.vacationLeaveDays / Math.max(1, emp.vacationLeaveQuota)) * 100)}%` }}
+                                    style={{ width: `${Math.min(100, (payroll.vacationLeaveDays / Math.max(1, settings.maxVacationLeavePerYear ?? 6)) * 100)}%` }}
                                   ></div>
                                 </div>
                               </div>
@@ -2747,7 +3420,7 @@ export default function App() {
                           <div>
                             <span className="text-slate-400 block text-[10px] uppercase font-bold">โอทีมาตรฐาน (ล่วงเวลา)</span>
                             <span className="font-medium text-slate-800">
-                              {settings.enableOT ? `อนุญาตคิด OT (${emp.otRatePerHour} บาท/ชม.)` : "ไม่เปิดใช้งาน OT"}
+                              {settings.enableOT !== false ? `อนุญาตคิด OT (${emp.otRatePerHour} บาท/ชม.)` : "ไม่เปิดใช้งาน OT"}
                             </span>
                           </div>
                         </div>
@@ -2830,7 +3503,7 @@ export default function App() {
                                     <div>
                                       <span className="text-slate-400 font-semibold">ออก:</span> <b className="text-zinc-800">{record.clockOut ? record.clockOut.substring(0, 5) : "--:--"} น.</b>
                                     </div>
-                                    {record.otMinutes > 0 && (
+                                    {settings.enableOT !== false && record.otMinutes > 0 && (
                                       <div className="text-indigo-600">
                                         <span>โอที:</span> <b>{Math.floor(record.otMinutes / 60)} ชม. {record.otMinutes % 60} น.</b>
                                       </div>
@@ -2995,7 +3668,7 @@ export default function App() {
           <div className="max-w-4xl mx-auto space-y-6">
             
             {/* รหัสเชื่อมต่อร้านสำหรับพนักงาน */}
-            <div className="bg-indigo-50 border border-indigo-100 rounded-3xl p-6 shadow-xs relative overflow-hidden text-left">
+            <div className="bg-indigo-50 border border-indigo-100 rounded-3xl p-6 shadow-xs relative overflow-hidden text-left animate-fadeIn">
               <div className="absolute right-0 top-0 translate-x-4 -translate-y-4 w-32 h-32 bg-indigo-100 rounded-full opacity-30 select-none pointer-events-none"></div>
               <h2 className="text-md font-bold text-indigo-950 mb-1 flex items-center gap-2">
                 <Navigation className="w-5 h-5 text-indigo-600" />
@@ -3005,27 +3678,114 @@ export default function App() {
                 ส่งรหัสร้านค้านี้ให้พนักงานของคุณกรอกในหน้าจอสำหรับพนักงาน (มือถือส่วนตัว) เพื่อเชื่อมต่อเครื่องกับระบบร้านค้านี้โดยตรง พนักงานจะสามารถลงเวลาทำงานได้สะดวก แต่ไม่สามารถดูหรือแก้ไขข้อมูลเงินเดือนและพนักงานของผู้อื่นได้
               </p>
               
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-                <div className="flex-1 bg-white border border-indigo-200 rounded-2xl px-4 py-3 font-mono text-xs text-slate-800 flex items-center justify-between shadow-xs">
-                  <span className="font-semibold select-all">{user?.uid || "กำลังโหลด..."}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (user?.uid) {
-                        navigator.clipboard.writeText(user.uid);
-                        setCopiedShopId(true);
-                        setTimeout(() => setCopiedShopId(false), 2000);
-                      }
-                    }}
-                    className="text-xs font-bold text-indigo-600 hover:text-indigo-800 transition cursor-pointer flex items-center gap-1 shrink-0 ml-4 px-2 py-1 rounded hover:bg-indigo-50"
-                  >
-                    <span>{copiedShopId ? "คัดลอกแล้ว! ✅" : "คัดลอกรหัส"}</span>
-                  </button>
+              {isEditingShopId ? (
+                <div className="space-y-3 bg-white p-4 rounded-2xl border border-indigo-100 shadow-sm relative z-10">
+                  <div className="text-xs font-bold text-slate-700">เปลี่ยนรหัสร้านค้าของคุณ:</div>
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                    <div className="flex-1 flex gap-2">
+                      <input
+                        type="text"
+                        className="flex-1 border border-slate-300 rounded-xl px-3 py-2 text-xs font-mono focus:outline-none focus:border-indigo-600 bg-white"
+                        placeholder="กรอกรหัสร้านใหม่ (เช่น my_store_1)"
+                        value={newShopIdInput}
+                        onChange={(e) => {
+                          setNewShopIdInput(e.target.value.replace(/[^a-zA-Z0-9_]/g, ""));
+                          setChangeShopIdError(null);
+                        }}
+                        disabled={changeShopIdLoading}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+                          let randStr = "";
+                          for (let i = 0; i < 16; i++) {
+                            randStr += chars.charAt(Math.floor(Math.random() * chars.length));
+                          }
+                          setNewShopIdInput(randStr);
+                          setChangeShopIdError(null);
+                        }}
+                        disabled={changeShopIdLoading}
+                        className="bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 text-xs font-bold px-3 py-2 rounded-xl transition flex items-center gap-1 cursor-pointer"
+                        title="สุ่มรหัสร้านแบบยากๆ มั่วๆ"
+                      >
+                        <span>🎲 สุ่มรหัสยาก</span>
+                      </button>
+                    </div>
+                    <div className="flex gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleSaveNewShopId}
+                        disabled={changeShopIdLoading}
+                        className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4 py-2 rounded-xl transition flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        {changeShopIdLoading ? "กำลังบันทึก..." : "บันทึกและเปลี่ยน"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsEditingShopId(false);
+                          setChangeShopIdError(null);
+                        }}
+                        disabled={changeShopIdLoading}
+                        className="bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-medium px-4 py-2 rounded-xl transition cursor-pointer"
+                      >
+                        ยกเลิก
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-amber-600 font-medium">
+                    ⚠️ การเปลี่ยนรหัสเชื่อมต่อจะส่งผลให้พนักงานที่ใช้รหัสเชื่อมต่อเดิมต้องกรอกรหัสใหม่เพื่อเชื่อมต่อใหม่อีกครั้งเพื่อความปลอดภัย
+                  </p>
+                  {changeShopIdError && (
+                    <div className="bg-red-50 border border-red-100 rounded-xl p-2.5 text-[10px] text-red-600">
+                      {changeShopIdError}
+                    </div>
+                  )}
                 </div>
-                <div className="text-[11px] text-slate-500 max-w-xs self-center">
-                  * เพียงแชร์ลิ้งก์แอปพลิเคชันนี้ และให้พนักงานกรอกรหัสร้านค้าด้านบนเพียงครั้งเดียว
+              ) : (
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                  <div className="flex-1 bg-white border border-indigo-200 rounded-2xl px-4 py-3 font-mono text-xs text-slate-800 flex items-center justify-between shadow-xs">
+                    <span className="font-semibold select-all">{settings.connectionCode || user?.uid || "กำลังโหลด..."}</span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const code = settings.connectionCode || user?.uid;
+                          if (code) {
+                            navigator.clipboard.writeText(code);
+                            setCopiedShopId(true);
+                            setTimeout(() => setCopiedShopId(false), 2000);
+                          }
+                        }}
+                        className="text-xs font-bold text-indigo-600 hover:text-indigo-800 transition cursor-pointer flex items-center gap-1 shrink-0 px-2 py-1 rounded hover:bg-indigo-50"
+                      >
+                        <span>{copiedShopId ? "คัดลอกแล้ว! ✅" : "คัดลอกรหัสเชื่อมต่อ"}</span>
+                      </button>
+                      <span className="text-slate-300">|</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewShopIdInput(settings.connectionCode || user?.uid || "");
+                          setIsEditingShopId(true);
+                          setChangeShopIdError(null);
+                        }}
+                        className="text-xs font-bold text-slate-600 hover:text-slate-800 transition cursor-pointer flex items-center gap-1 shrink-0 px-2 py-1 rounded hover:bg-slate-100"
+                      >
+                        <span>✏️ แก้ไขรหัสเชื่อมต่อ</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-slate-500 max-w-xs self-center">
+                    * แชร์ลิงก์นี้ให้พนักงาน และใช้รหัสเชื่อมต่อนี้สำหรับเชื่อมต่อเครื่องของพนักงานเพื่อลงเวลาทำงาน
+                  </div>
                 </div>
-              </div>
+              )}
+              {changeShopIdSuccess && (
+                <div className="mt-3 bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs text-emerald-700 font-semibold animate-fadeIn">
+                  เปลี่ยนรหัสเชื่อมต่อสำเร็จแล้ว! 🎉 พนักงานสามารถเข้าสู่ระบบโดยใช้รหัสเชื่อมต่อใหม่นี้ได้ทันที
+                </div>
+              )}
             </div>
 
             {/* Standard Times settings */}
@@ -3185,6 +3945,138 @@ export default function App() {
                     </label>
                   </div>
 
+                </div>
+              </div>
+
+              {/* Absence & Leave Quotas Configuration */}
+              <div className="pt-4 mt-6 border-t border-slate-100">
+                <span className="text-xs font-bold text-slate-800 block mb-1">
+                  โควตาและอัตราหักเงินกรณีขาด/ลาเกินสิทธิ์ (Absence & Leave Quotas)
+                </span>
+                <p className="text-[10px] text-slate-400 mb-3.5">
+                  กำหนดสิทธิ์จำนวนวันที่พนักงานสามารถขาดหรือลาได้ต่อเดือน/ปี หากพนักงานขาดเกินหรือลาเกินโควตาที่ระบุ ระบบจะคำนวณหักเงินตามอัตราที่ท่านกำหนดด้านล่าง
+                </p>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 bg-slate-50/50 p-4.5 rounded-2xl border border-slate-200/50">
+                  {/* Absence Limits */}
+                  <div className="space-y-3.5">
+                    <span className="text-xs font-bold text-indigo-950 block border-b border-indigo-100/50 pb-1 flex items-center gap-1">
+                      🚫 <span>โควตาวันขาดงานสูงสุด (Absence Limits)</span>
+                    </span>
+                    
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-600 mb-1">ขาดได้สูงสุด (วัน/เดือน)</label>
+                        <input 
+                          type="number" 
+                          min={0}
+                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-mono focus:outline-none focus:border-indigo-600"
+                          value={settings.maxAbsencesPerMonth ?? ""}
+                          onChange={(e) => setSettings(prev => ({ ...prev, maxAbsencesPerMonth: e.target.value === "" ? undefined : Number(e.target.value) }))}
+                          placeholder="ไม่จำกัด"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-600 mb-1">ขาดได้สูงสุด (วัน/ปี)</label>
+                        <input 
+                          type="number" 
+                          min={0}
+                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-mono focus:outline-none focus:border-indigo-600"
+                          value={settings.maxAbsencesPerYear ?? ""}
+                          onChange={(e) => setSettings(prev => ({ ...prev, maxAbsencesPerYear: e.target.value === "" ? undefined : Number(e.target.value) }))}
+                          placeholder="ไม่จำกัด"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-bold text-red-650 mb-1">
+                        💸 อัตราหักเงินค่าปรับเมื่อขาดงานเกินสิทธิ์ (บาท/วัน)
+                      </label>
+                      <input 
+                        type="number" 
+                        min={0}
+                        className="w-full bg-white border border-red-200 focus:border-red-600 rounded-lg px-3 py-1.5 text-xs font-semibold text-red-600 font-mono focus:outline-none"
+                        value={settings.exceededAbsenceDeductionPerDay ?? ""}
+                        onChange={(e) => setSettings(prev => ({ ...prev, exceededAbsenceDeductionPerDay: e.target.value === "" ? undefined : Number(e.target.value) }))}
+                        placeholder="เช่น 500"
+                      />
+                      <span className="text-[9px] text-red-500 block mt-1">
+                        * เมื่อขาดเกินโควตา จะโดนปรับเพิ่มอีกตามจำนวนเงินที่ตั้งไว้นี้ นอกเหนือจากการหักค่าจ้างปกติ
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Leave Limits */}
+                  <div className="space-y-3.5">
+                    <span className="text-xs font-bold text-indigo-950 block border-b border-indigo-100/50 pb-1 flex items-center gap-1">
+                      📅 <span>โควตาวันลางานสูงสุด (Leave Limits)</span>
+                    </span>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-600 mb-1">ลารวมสูงสุด (วัน/เดือน)</label>
+                        <input 
+                          type="number" 
+                          min={0}
+                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-mono focus:outline-none focus:border-indigo-600"
+                          value={settings.maxLeavesPerMonth ?? ""}
+                          onChange={(e) => setSettings(prev => ({ ...prev, maxLeavesPerMonth: e.target.value === "" ? undefined : Number(e.target.value) }))}
+                          placeholder="ไม่จำกัด"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-600 mb-1">ลารวมสูงสุด (วัน/ปี)</label>
+                        <input 
+                          type="number" 
+                          min={0}
+                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-mono focus:outline-none focus:border-indigo-600"
+                          value={settings.maxLeavesPerYear ?? ""}
+                          onChange={(e) => setSettings(prev => ({ ...prev, maxLeavesPerYear: e.target.value === "" ? undefined : Number(e.target.value) }))}
+                          placeholder="ไม่จำกัด"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 pt-1 border-t border-slate-200/50">
+                      <div>
+                        <label className="block text-[9px] font-bold text-indigo-600 mb-1">ลากิจ (วัน/ปี)</label>
+                        <input 
+                          type="number" 
+                          min={0}
+                          className="w-full bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs font-mono focus:outline-none"
+                          value={settings.maxPersonalLeavePerYear ?? ""}
+                          onChange={(e) => setSettings(prev => ({ ...prev, maxPersonalLeavePerYear: e.target.value === "" ? undefined : Number(e.target.value) }))}
+                          placeholder="ไม่จำกัด"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[9px] font-bold text-blue-600 mb-1">ลาป่วย (วัน/ปี)</label>
+                        <input 
+                          type="number" 
+                          min={0}
+                          className="w-full bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs font-mono focus:outline-none"
+                          value={settings.maxSickLeavePerYear ?? ""}
+                          onChange={(e) => setSettings(prev => ({ ...prev, maxSickLeavePerYear: e.target.value === "" ? undefined : Number(e.target.value) }))}
+                          placeholder="ไม่จำกัด"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[9px] font-bold text-teal-600 mb-1">พักร้อน (วัน/ปี)</label>
+                        <input 
+                          type="number" 
+                          min={0}
+                          className="w-full bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs font-mono focus:outline-none"
+                          value={settings.maxVacationLeavePerYear ?? ""}
+                          onChange={(e) => setSettings(prev => ({ ...prev, maxVacationLeavePerYear: e.target.value === "" ? undefined : Number(e.target.value) }))}
+                          placeholder="ไม่จำกัด"
+                        />
+                      </div>
+                    </div>
+                    <span className="text-[9px] text-slate-450 block leading-tight">
+                      * วันลาที่เกินโควตารายปีที่กำหนดนี้ จะถูกคำนวณเป็น "ลามีหักเงิน (Unpaid)" ในสรุปผลอัตโนมัติ
+                    </span>
+                  </div>
                 </div>
               </div>
 
@@ -3357,7 +4249,7 @@ export default function App() {
                 <span>ล้างข้อมูลทั้งหมดในโปรแกรม (เริ่มใช้งานใหม่)</span>
               </button>
               <p className="text-[10px] text-red-400 mt-2">
-                * ข้อมูลทั้งหมดของบัญชี {user?.email} จะถูกลบออกจากฐานข้อมูลระบบ Cloud Firestore ถาวร
+                * ข้อมูลทั้งหมดของบัญชี {getDisplayUser(user?.email)} จะถูกลบออกจากฐานข้อมูลระบบ Cloud Firestore ถาวร
               </p>
             </div>
           </div>
@@ -3503,6 +4395,66 @@ export default function App() {
           </div>
         )}
 
+        {/* EXIT EMPLOYEE MODE ACCESS MODAL */}
+        {showExitEmployeeModeModal && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+            <div className="bg-white rounded-3xl max-w-sm w-full p-6 shadow-2xl border border-slate-100 text-center relative overflow-hidden animate-scaleUp">
+              <div className="absolute top-0 inset-x-0 h-1.5 bg-red-600"></div>
+              
+              <div className="w-14 h-14 rounded-2xl bg-red-50 text-red-600 flex items-center justify-center mx-auto mb-4">
+                <Lock className="w-7 h-7 animate-bounce" />
+              </div>
+
+              <h3 className="text-lg font-bold text-slate-900 mb-1">
+                ออกจากโหมดพนักงาน (Exit Employee Mode)
+              </h3>
+              <p className="text-xs text-slate-500 mb-6">
+                กรุณากรอกรหัสผ่านผู้ดูแลระบบ (Admin PIN) เพื่อดำเนินการต่อ
+              </p>
+
+              <form onSubmit={handleVerifyExitEmployeeMode} className="space-y-4">
+                <div>
+                  <input
+                    type="password"
+                    placeholder="กรอกรหัสผ่าน"
+                    autoFocus
+                    maxLength={10}
+                    className="w-full border-2 border-slate-200 focus:border-red-500 rounded-xl px-4 py-3 text-center text-lg font-bold focus:outline-none font-mono tracking-widest bg-slate-50"
+                    value={exitEmployeeModeInput}
+                    onChange={(e) => setExitEmployeeModeInput(e.target.value.replace(/[^0-9]/g, ""))}
+                  />
+                  {exitEmployeeModeError && (
+                    <p className="text-xs text-red-600 mt-2 font-medium flex items-center justify-center gap-1 bg-red-50 py-1.5 px-3 rounded-lg border border-red-100">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{exitEmployeeModeError}</span>
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex gap-2.5 pt-2">
+                  <button
+                    type="button"
+                    className="flex-1 border border-slate-200 hover:bg-slate-50 text-slate-600 font-semibold py-2.5 rounded-xl text-xs transition cursor-pointer"
+                    onClick={() => {
+                      setShowExitEmployeeModeModal(false);
+                      setExitEmployeeModeInput("");
+                      setExitEmployeeModeError(null);
+                    }}
+                  >
+                    ยกเลิก / ปิด
+                  </button>
+                  <button
+                    type="submit"
+                    className="flex-1 bg-red-600 hover:bg-red-700 text-white font-bold py-2.5 rounded-xl text-xs transition cursor-pointer"
+                  >
+                    ยืนยัน / ปิดโหมด
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
+
         {/* CUSTOM CONFIRM CLEAR ALL DATA MODAL */}
         {showClearDataModal && (
           <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
@@ -3519,7 +4471,7 @@ export default function App() {
               
               <div className="text-xs text-slate-500 space-y-2 mb-6 text-left bg-slate-50 p-4 rounded-2xl border border-slate-100">
                 <p className="font-bold text-red-600">⚠️ คำเตือนสำคัญมาก:</p>
-                <p>• ข้อมูลพนักงานและประวัติตารางเวลาทั้งหมดของบัญชี <b className="text-slate-800">{user?.email}</b> จะถูกลบออกถาวร</p>
+                <p>• ข้อมูลพนักงานและประวัติตารางเวลาทั้งหมดของบัญชี <b className="text-slate-800">{getDisplayUser(user?.email)}</b> จะถูกลบออกถาวร</p>
                 <p>• ประวัติการสแตมป์เข้า-ออกงาน รายวัน รายเดือน ทั้งหมดจะหายไปทันที</p>
                 <p>• การตั้งค่าเวลาร้านและพิกัด GPS จะถูกรีเซ็ตกลับเป็นค่าเริ่มต้น</p>
                 <p className="font-semibold text-slate-700">* การกระทำนี้ไม่สามารถย้อนคืนหรือกู้คืนได้ทุกกรณี</p>
