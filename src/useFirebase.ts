@@ -1,6 +1,6 @@
 import { useState, useEffect, SetStateAction, Dispatch } from "react";
-import { collection, doc, setDoc, deleteDoc, onSnapshot, getDoc } from "firebase/firestore";
-import { db } from "./firebase";
+import { collection, doc, setDoc, deleteDoc, onSnapshot } from "firebase/firestore";
+import { db, getDocWithTimeout } from "./firebase";
 import { Employee, AttendanceRecord, GeneralSettings } from "./types";
 import { DEFAULT_SETTINGS } from "./data";
 
@@ -62,7 +62,7 @@ export function useFirebaseData() {
         const usernameClean = storedUsername.trim().toLowerCase();
         try {
           const settingsRef = doc(db, "users", usernameClean, "settings", "general");
-          const settingsSnap = await getDoc(settingsRef);
+          const settingsSnap = await getDocWithTimeout(settingsRef, 4000);
           if (settingsSnap.exists()) {
             const data = settingsSnap.data();
             // Check password stored in Settings document
@@ -254,7 +254,7 @@ export function useFirebaseData() {
 
     try {
       const settingsRef = doc(db, "users", username, "settings", "general");
-      const settingsSnap = await getDoc(settingsRef);
+      const settingsSnap = await getDocWithTimeout(settingsRef, 6000);
       if (settingsSnap.exists()) {
         throw new Error("ชื่อผู้ใช้งานนี้ถูกใช้งานไปแล้วในระบบ กรุณาใช้ชื่ออื่นในการสมัครสมาชิก");
       }
@@ -309,7 +309,7 @@ export function useFirebaseData() {
 
     try {
       const settingsRef = doc(db, "users", username, "settings", "general");
-      const settingsSnap = await getDoc(settingsRef);
+      const settingsSnap = await getDocWithTimeout(settingsRef, 6000);
       if (!settingsSnap.exists()) {
         throw new Error("ไม่พบข้อมูลชื่อผู้ใช้งานนี้ในระบบ กรุณาตรวจสอบอีกครั้ง หรือสมัครสมาชิกใหม่");
       }
@@ -399,7 +399,7 @@ export function useFirebaseData() {
     try {
       // 1. Check if the new connection code is already registered by someone else
       const mappingRef = doc(db, "shop_codes", newCode);
-      const mappingSnap = await getDoc(mappingRef);
+      const mappingSnap = await getDocWithTimeout(mappingRef, 6000);
       if (mappingSnap.exists()) {
         const existingOwner = mappingSnap.data().ownerUid;
         if (existingOwner && existingOwner !== ownerUid) {

@@ -36,8 +36,8 @@ import { Employee, AttendanceRecord, GeneralSettings, SalaryType } from "./types
 import { DEFAULT_SETTINGS, MOCK_EMPLOYEES, generateMockAttendance } from "./data";
 import { calculateAttendanceMinutes, calculateEmployeeMonthlyPayroll, exportToCSV, calculateDistanceMeters, calculateTenure } from "./utils";
 import { useFirebaseData } from "./useFirebase";
-import { db } from "./firebase";
-import { collection, doc, onSnapshot, setDoc, getDoc } from "firebase/firestore";
+import { db, getDocWithTimeout } from "./firebase";
+import { collection, doc, onSnapshot, setDoc } from "firebase/firestore";
 
 export default function App() {
   // --- 1. Core State & Data Persistence ---
@@ -165,7 +165,7 @@ export default function App() {
       try {
         // First try to look up in shop_codes mapping
         const mappingRef = doc(db, "shop_codes", staffShopId);
-        const mappingSnap = await getDoc(mappingRef);
+        const mappingSnap = await getDocWithTimeout(mappingRef, 6000);
         if (mappingSnap.exists()) {
           const ownerUid = mappingSnap.data().ownerUid;
           if (ownerUid) {
@@ -178,7 +178,7 @@ export default function App() {
 
         // Backward compatibility: If no shop_codes mapping exists, check if the code is a direct username
         const directRef = doc(db, "users", staffShopId, "settings", "general");
-        const directSnap = await getDoc(directRef);
+        const directSnap = await getDocWithTimeout(directRef, 6000);
         if (directSnap.exists()) {
           setResolvedStaffOwnerUid(staffShopId);
           localStorage.setItem("shiftmaster_resolved_owner_uid", staffShopId);
