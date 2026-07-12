@@ -28,7 +28,9 @@ import {
   Menu,
   RotateCw,
   Zap,
-  Sparkles
+  Sparkles,
+  Smartphone,
+  Share2
 } from "lucide-react";
 import { Employee, AttendanceRecord, GeneralSettings, SalaryType } from "./types";
 import { DEFAULT_SETTINGS, MOCK_EMPLOYEES, generateMockAttendance } from "./data";
@@ -402,6 +404,10 @@ export default function App() {
 
   // Custom Employee deletion popup confirmation state
   const [employeeToDelete, setEmployeeToDelete] = useState<{ id: string, name: string } | null>(null);
+
+  // Install guide modal state
+  const [showInstallGuideModal, setShowInstallGuideModal] = useState<boolean>(false);
+  const [installGuideTab, setInstallGuideTab] = useState<"ios" | "android">("ios");
 
   // Geolocation/GPS states
   const [gpsChecking, setGpsChecking] = useState<boolean>(false);
@@ -1419,10 +1425,54 @@ export default function App() {
 
   if (!isReady) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-100 text-slate-600 font-sans">
-        <div className="flex flex-col items-center">
-          <Clock className="w-12 h-12 mb-4 text-indigo-500 animate-pulse" />
-          <p className="text-lg">กำลังซิงค์ข้อมูลลงเครื่อง...</p>
+      <div className="min-h-screen flex items-center justify-center bg-slate-100 text-slate-600 font-sans p-4">
+        <div className="flex flex-col items-center max-w-sm w-full text-center bg-white p-8 rounded-3xl shadow-xl border border-slate-200/80 animate-scaleUp">
+          <Clock className="w-14 h-14 mb-4 text-indigo-500 animate-pulse animate-duration-1000" />
+          <h3 className="text-lg font-bold text-slate-900 mb-2">กำลังซิงค์ข้อมูลลงเครื่อง...</h3>
+          
+          {employeeMode && (
+            <div className="w-full mt-2">
+              <p className="text-xs text-slate-500 bg-slate-50 rounded-xl py-2 px-3 border border-slate-100 font-mono mb-4 break-all">
+                รหัสเชื่อมต่อที่ใช้: <span className="font-bold text-slate-800">{staffShopId}</span>
+              </p>
+              
+              {staffShopError && (
+                <div className="bg-red-50 border border-red-150 rounded-2xl p-4 text-xs text-red-600 mb-5 text-left flex items-start gap-2.5">
+                  <AlertCircle className="w-5 h-5 shrink-0 text-red-500 mt-0.5" />
+                  <div>
+                    <span className="font-bold block mb-0.5">เชื่อมต่อล้มเหลว</span>
+                    <span>{staffShopError}</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-col gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    // Reset everything back to selection screen
+                    localStorage.removeItem("shiftmaster_employee_mode");
+                    localStorage.removeItem("shiftmaster_staff_shop_id");
+                    localStorage.removeItem("shiftmaster_resolved_owner_uid");
+                    setEmployeeMode(false);
+                    setStaffShopId("");
+                    setResolvedStaffOwnerUid("");
+                    setStaffShopError(null);
+                    setLoginRole("employee"); // Send back to employee entry screen
+                  }}
+                  className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs transition cursor-pointer flex items-center justify-center gap-1.5"
+                >
+                  ✏️ แก้ไขรหัสเชื่อมต่อ / ย้อนกลับ
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!employeeMode && (
+            <p className="text-xs text-slate-400 mt-2">
+              กำลังดาวน์โหลดข้อมูลร้านค้าและเวลาเข้างานเพื่อความแม่นยำ กรุณารอสักครู่...
+            </p>
+          )}
         </div>
       </div>
     );
@@ -1513,6 +1563,13 @@ export default function App() {
                 <span className="text-[10px] text-slate-400 font-mono truncate">ID: {staffShopId}</span>
               </div>
               
+              <button 
+                onClick={() => setShowInstallGuideModal(true)}
+                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white shadow-md shadow-indigo-900/50 transition text-sm font-medium cursor-pointer"
+              >
+                <span>📱 ติดตั้งแอปบนมือถือ</span>
+              </button>
+
               <button 
                 onClick={() => {
                   setExitEmployeeModeInput("");
@@ -2112,6 +2169,146 @@ export default function App() {
               >
                 รับทราบและตกลง (OK)
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* MOBILE APP HOME SCREEN INSTALLATION GUIDE MODAL */}
+        {showInstallGuideModal && (
+          <div className="fixed inset-0 bg-black/60 backdrop-blur-xs flex items-center justify-center z-[110] p-4">
+            <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-100 relative overflow-hidden animate-scaleUp">
+              <div className="absolute top-0 inset-x-0 h-1.5 bg-gradient-to-r from-indigo-500 via-sky-500 to-indigo-600"></div>
+              
+              {/* Header */}
+              <div className="flex justify-between items-center mb-4">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                    <Smartphone className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-slate-900 text-sm">วิธีติดตั้งแอปบนหน้าจอมือถือ</h3>
+                    <p className="text-[10px] text-slate-500">เพิ่มไอคอนลงบนหน้าจอโฮมเพื่อเข้าใช้งานง่ายเหมือนแอปทั่วไป</p>
+                  </div>
+                </div>
+                <button 
+                  onClick={() => setShowInstallGuideModal(false)}
+                  className="p-1 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-600 cursor-pointer transition"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* OS Tabs */}
+              <div className="flex gap-2 p-1 bg-slate-100 rounded-xl mb-5">
+                <button
+                  type="button"
+                  onClick={() => setInstallGuideTab("ios")}
+                  className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                    installGuideTab === "ios" 
+                      ? "bg-white text-indigo-600 shadow-xs" 
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <span>🍎 iOS (iPhone / iPad)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInstallGuideTab("android")}
+                  className={`flex-1 py-2 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                    installGuideTab === "android" 
+                      ? "bg-white text-indigo-600 shadow-xs" 
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <span>🤖 Android / อื่นๆ</span>
+                </button>
+              </div>
+
+              {/* Instructions Content */}
+              {installGuideTab === "ios" ? (
+                <div className="space-y-4">
+                  <div className="text-xs text-slate-500 leading-relaxed text-center bg-indigo-50/50 border border-indigo-100/30 p-2.5 rounded-xl">
+                    กรุณาเปิดลิงก์นี้ด้วยเบราว์เซอร์ <b>Safari</b> บนเครื่อง iPhone/iPad ของท่าน เพื่อติดตั้งแอป
+                  </div>
+                  
+                  <div className="space-y-3">
+                    <div className="flex items-start gap-3">
+                      <div className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5">1</div>
+                      <p className="text-xs text-slate-700">
+                        เปิดเว็บหน้านี้ใน <b>Safari</b> จากนั้นกดปุ่ม <b>แชร์ (Share)</b> <span className="inline-flex bg-slate-100 border p-1 rounded-md text-slate-800"><Share2 className="w-3.5 h-3.5" /></span> ที่แถบด้านล่างจอ
+                      </p>
+                    </div>
+
+                    <div className="flex items-start gap-3">
+                      <div className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5">2</div>
+                      <p className="text-xs text-slate-700">
+                        เลื่อนเมนูคำสั่งลงมาด้านล่าง แล้วเลือก <b>"เพิ่มไปยังหน้าจอโฮม" (Add to Home Screen)</b> ➕
+                      </p>
+                    </div>
+
+                    <div className="flex items-start gap-3">
+                      <div className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5">3</div>
+                      <p className="text-xs text-slate-700">
+                        ตั้งชื่อไอคอนตามต้องการ (เช่น <b>"ลงเวลาพนักงาน"</b>) จากนั้นกดปุ่ม <b>"เพิ่ม" (Add)</b> ที่มุมบนขวา
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="border-t border-slate-105 pt-3.5 mt-2">
+                    <div className="bg-emerald-50 text-emerald-700 p-3 rounded-2xl text-[11px] leading-relaxed flex items-center gap-2">
+                      <span>✨</span>
+                      <span><b>เสร็จเรียบร้อย!</b> แอปจะแสดงเป็นไอคอนบนหน้าจอมือถือ กดเข้าทำงานได้สะดวกรวดเร็วโดยไม่ต้องเปิดผ่านเบราว์เซอร์อีกต่อไป</span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="text-xs text-slate-500 leading-relaxed text-center bg-indigo-50/50 border border-indigo-100/30 p-2.5 rounded-xl">
+                    กรุณาเปิดลิงก์นี้ด้วยเบราว์เซอร์ <b>Google Chrome</b> บนโทรศัพท์ระบบ Android เพื่อติดตั้งแอป
+                  </div>
+
+                  <div className="space-y-3">
+                    <div className="flex items-start gap-3">
+                      <div className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5">1</div>
+                      <p className="text-xs text-slate-700">
+                        เปิดเว็บนี้ใน <b>Chrome</b> จากนั้นแตะปุ่ม <b>เมนูสามจุด (⋮)</b> ที่มุมบนขวาของหน้าจอ
+                      </p>
+                    </div>
+
+                    <div className="flex items-start gap-3">
+                      <div className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5">2</div>
+                      <p className="text-xs text-slate-700">
+                        เลือกเมนู <b>"เพิ่มลงในหน้าจอหลัก" (Add to Home Screen)</b> หรือ <b>"ติดตั้งแอป" (Install App)</b>
+                      </p>
+                    </div>
+
+                    <div className="flex items-start gap-3">
+                      <div className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5">3</div>
+                      <p className="text-xs text-slate-700">
+                        แตะปุ่ม <b>"เพิ่ม" (Add)</b> หรือ <b>"ติดตั้ง" (Install)</b> เพื่อยืนยันการเพิ่มไอคอนลงจอหลัก
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="border-t border-slate-105 pt-3.5 mt-2">
+                    <div className="bg-emerald-50 text-emerald-700 p-3 rounded-2xl text-[11px] leading-relaxed flex items-center gap-2">
+                      <span>✨</span>
+                      <span><b>เสร็จเรียบร้อย!</b> ไอคอนแอปจะไปปรากฏบนหน้าจอหลักของคุณทันที สามารถกดลงชื่อและบันทึกเวลาทำงานได้ทันที</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Close button */}
+              <div className="mt-6">
+                <button
+                  type="button"
+                  onClick={() => setShowInstallGuideModal(false)}
+                  className="w-full bg-slate-900 hover:bg-slate-800 text-white py-3 rounded-xl font-bold text-xs transition cursor-pointer"
+                >
+                  ปิดหน้าต่างนี้ (Close)
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -3744,10 +3941,13 @@ export default function App() {
                   )}
                 </div>
               ) : (
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-                  <div className="flex-1 bg-white border border-indigo-200 rounded-2xl px-4 py-3 font-mono text-xs text-slate-800 flex items-center justify-between shadow-xs">
-                    <span className="font-semibold select-all">{settings.connectionCode || user?.uid || "กำลังโหลด..."}</span>
-                    <div className="flex items-center gap-2">
+                <div className="flex flex-col lg:flex-row items-stretch lg:items-center gap-4">
+                  <div className="flex-1 bg-white border border-indigo-200 rounded-3xl p-4 font-mono text-xs text-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3.5 shadow-sm">
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block sm:inline">รหัสเชื่อมต่อ:</span>
+                      <span className="font-bold text-slate-900 select-all text-sm tracking-wider bg-indigo-50/50 px-3 py-1.5 rounded-xl border border-indigo-100/30 block sm:inline text-center sm:text-left">{settings.connectionCode || user?.uid || "กำลังโหลด..."}</span>
+                    </div>
+                    <div className="flex items-center justify-center sm:justify-end gap-2 border-t sm:border-t-0 pt-3 sm:pt-0 border-slate-100">
                       <button
                         type="button"
                         onClick={() => {
@@ -3758,11 +3958,10 @@ export default function App() {
                             setTimeout(() => setCopiedShopId(false), 2000);
                           }
                         }}
-                        className="text-xs font-bold text-indigo-600 hover:text-indigo-800 transition cursor-pointer flex items-center gap-1 shrink-0 px-2 py-1 rounded hover:bg-indigo-50"
+                        className="text-xs font-bold text-indigo-600 hover:text-indigo-800 bg-indigo-50 hover:bg-indigo-100/70 transition cursor-pointer flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl shrink-0 border border-indigo-100"
                       >
-                        <span>{copiedShopId ? "คัดลอกแล้ว! ✅" : "คัดลอกรหัสเชื่อมต่อ"}</span>
+                        <span>{copiedShopId ? "คัดลอกแล้ว! ✅" : "📋 คัดลอกรหัส"}</span>
                       </button>
-                      <span className="text-slate-300">|</span>
                       <button
                         type="button"
                         onClick={() => {
@@ -3770,14 +3969,21 @@ export default function App() {
                           setIsEditingShopId(true);
                           setChangeShopIdError(null);
                         }}
-                        className="text-xs font-bold text-slate-600 hover:text-slate-800 transition cursor-pointer flex items-center gap-1 shrink-0 px-2 py-1 rounded hover:bg-slate-100"
+                        className="text-xs font-bold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 transition cursor-pointer flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl shrink-0 border border-slate-200"
                       >
-                        <span>✏️ แก้ไขรหัสเชื่อมต่อ</span>
+                        <span>✏️ แก้ไขรหัส</span>
                       </button>
                     </div>
                   </div>
-                  <div className="text-[11px] text-slate-500 max-w-xs self-center">
+                  <div className="text-[11px] text-slate-500 max-w-xs self-center lg:self-start lg:pt-1">
                     * แชร์ลิงก์นี้ให้พนักงาน และใช้รหัสเชื่อมต่อนี้สำหรับเชื่อมต่อเครื่องของพนักงานเพื่อลงเวลาทำงาน
+                    <button
+                      type="button"
+                      onClick={() => setShowInstallGuideModal(true)}
+                      className="block mt-1 text-[11px] font-bold text-indigo-600 hover:underline cursor-pointer text-left"
+                    >
+                      📱 วิธีติดตั้งเป็นไอคอนบนหน้าจอมือถือพนักงาน
+                    </button>
                   </div>
                 </div>
               )}
