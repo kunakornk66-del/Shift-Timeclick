@@ -30,11 +30,13 @@ import {
   Zap,
   Sparkles,
   Smartphone,
-  Share2
+  Share2,
+  FileDown
 } from "lucide-react";
 import { Employee, AttendanceRecord, GeneralSettings, SalaryType } from "./types";
 import { DEFAULT_SETTINGS, MOCK_EMPLOYEES, generateMockAttendance } from "./data";
 import { calculateAttendanceMinutes, calculateEmployeeMonthlyPayroll, exportToCSV, calculateDistanceMeters, calculateTenure } from "./utils";
+import { generateMonthlyPDFReport } from "./pdfReport";
 import { useFirebaseData } from "./useFirebase";
 import { db, getDocWithTimeout } from "./firebase";
 import { collection, doc, onSnapshot, setDoc } from "firebase/firestore";
@@ -81,6 +83,9 @@ export default function App() {
   const [changeShopIdError, setChangeShopIdError] = useState<string | null>(null);
   const [changeShopIdLoading, setChangeShopIdLoading] = useState<boolean>(false);
   const [changeShopIdSuccess, setChangeShopIdSuccess] = useState<boolean>(false);
+  
+  const [pdfExportLoading, setPdfExportLoading] = useState<boolean>(false);
+  const [pdfExportProgress, setPdfExportProgress] = useState<string>("");
   
   const [staffEmployees, setStaffEmployees] = useState<Employee[]>([]);
   const [staffSettings, setStaffSettings] = useState<GeneralSettings>(DEFAULT_SETTINGS);
@@ -991,6 +996,26 @@ export default function App() {
     exportToCSV(activeMonthPayroll, reportYear, reportMonth, settings.storeName || "Shop");
   };
 
+  // Download Report PDF
+  const triggerPDFExport = async () => {
+    setPdfExportLoading(true);
+    setPdfExportProgress("กำลังเตรียมสร้างเอกสาร PDF...");
+    try {
+      await generateMonthlyPDFReport(
+        activeMonthPayroll,
+        reportYear,
+        reportMonth,
+        settings,
+        (status) => setPdfExportProgress(status)
+      );
+    } catch (err) {
+      console.error("PDF Export Error:", err);
+    } finally {
+      setPdfExportLoading(false);
+      setPdfExportProgress("");
+    }
+  };
+
   const handleSaveNewShopId = async () => {
     setChangeShopIdError(null);
     setChangeShopIdSuccess(false);
@@ -1286,7 +1311,11 @@ export default function App() {
                   }
                 }}
                 className="space-y-3.5"
+                autoComplete="off"
               >
+                {/* Dummy hidden inputs to prevent modern browsers from autofilling saved credentials */}
+                <input type="text" name="prevent_autofill_username" style={{ display: "none" }} />
+                <input type="password" name="prevent_autofill_password" style={{ display: "none" }} />
                 <div>
                   <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1">
                     {ownerIsRegistering ? "ชื่อผู้ใช้งานที่ต้องการ (Username)" : "ชื่อผู้ใช้งาน (Username) หรือ อีเมล"}
@@ -3262,11 +3291,30 @@ export default function App() {
 
                   {/* Excel Download button */}
                   <button
-                    className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4.5 py-2 rounded-xl shadow-xs transition active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer ml-auto md:ml-0"
+                    className="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold px-4.5 py-2 rounded-xl shadow-xs transition active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer"
                     onClick={triggerExcelExport}
                   >
                     <FileSpreadsheet className="w-4 h-4" />
                     <span>ดาวน์โหลดไฟล์ Excel (CSV)</span>
+                  </button>
+
+                  {/* PDF Download button */}
+                  <button
+                    disabled={pdfExportLoading}
+                    className="bg-rose-600 hover:bg-rose-700 disabled:bg-rose-400 text-white text-xs font-bold px-4.5 py-2 rounded-xl shadow-xs transition active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer"
+                    onClick={triggerPDFExport}
+                  >
+                    {pdfExportLoading ? (
+                      <>
+                        <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
+                        <span>{pdfExportProgress || "กำลังสร้าง PDF..."}</span>
+                      </>
+                    ) : (
+                      <>
+                        <FileDown className="w-4 h-4" />
+                        <span>ดาวน์โหลดรายงาน PDF ประจำเดือน</span>
+                      </>
+                    )}
                   </button>
 
                 </div>
@@ -3739,7 +3787,7 @@ export default function App() {
                               displayStatus = "❌ ขาดงาน (ระบบมาร์กสุทธิอัตโนมัติ)";
                               displayBadgeColor = "text-red-650 bg-red-50/20 text-slate-400";
                             } else {
-                              displayStatus = "🏠 วันพักร้อนประจำสัปดาห์";
+                              displayStatus = "🏠 วันหยุดประจำสัปดาห์";
                               displayBadgeColor = "text-slate-300 bg-slate-50/30";
                             }
                           }
