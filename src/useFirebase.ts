@@ -238,15 +238,17 @@ export function useFirebaseData() {
   };
 
   // Custom Sign Up - Creates credentials directly inside settings doc in Firestore
-  const signUpWithEmail = async (usernameInput: string, pass: string) => {
+  const signUpWithEmail = async (usernameInput: string, pass: string, autoLogin = true) => {
     setAuthError(null);
     const username = usernameInput.trim().toLowerCase();
 
     if (!username) {
       throw new Error("กรุณากรอกชื่อผู้ใช้งาน");
     }
-    if (!/^[a-zA-Z0-9_]+$/.test(username)) {
-      throw new Error("ชื่อผู้ใช้งาน (Username) ต้องเป็นภาษาอังกฤษ ตัวเลข หรือขีดล่าง (_) เท่านั้น");
+    const isUsername = /^[a-zA-Z0-9_]+$/.test(username);
+    const isEmail = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(username);
+    if (!isUsername && !isEmail) {
+      throw new Error("ชื่อผู้ใช้งาน (Username) ต้องเป็นภาษาอังกฤษ ตัวเลข ขีดล่าง (_) หรืออยู่ในรูปแบบอีเมลที่ถูกต้อง");
     }
     if (!pass || pass.length < 6) {
       throw new Error("รหัสผ่านต้องมีความยาวอย่างน้อย 6 ตัวอักษร");
@@ -279,16 +281,18 @@ export function useFirebaseData() {
       // Also register the connection code in the shop_codes collection mapping
       await setDoc(doc(db, "shop_codes", code), { ownerUid: username });
 
-      // Save credentials in localStorage for automatic recovery on reload
-      localStorage.setItem("shiftmaster_login_username", username);
-      localStorage.setItem("shiftmaster_login_password", pass);
+      if (autoLogin) {
+        // Save credentials in localStorage for automatic recovery on reload
+        localStorage.setItem("shiftmaster_login_username", username);
+        localStorage.setItem("shiftmaster_login_password", pass);
 
-      // Trigger user login state
-      setUser({
-        uid: username,
-        email: `${username}@shiftmaster.com`,
-        displayName: username
-      });
+        // Trigger user login state
+        setUser({
+          uid: username,
+          email: `${username}@shiftmaster.com`,
+          displayName: username
+        });
+      }
     } catch (err: any) {
       console.error("Custom Sign Up Error:", err);
       throw new Error(err?.message || String(err));

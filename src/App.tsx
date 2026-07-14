@@ -86,6 +86,7 @@ export default function App() {
   const [staffSettings, setStaffSettings] = useState<GeneralSettings>(DEFAULT_SETTINGS);
   const [staffAttendance, setStaffAttendance] = useState<AttendanceRecord[]>([]);
   const [staffReady, setStaffReady] = useState<boolean>(false);
+  const [syncTimeoutReached, setSyncTimeoutReached] = useState<boolean>(false);
 
   const [loginRole, setLoginRole] = useState<"select" | "owner" | "employee">("select");
   const [ownerEmail, setOwnerEmail] = useState<string>("");
@@ -212,6 +213,18 @@ export default function App() {
   const settings = employeeMode ? staffSettings : firebaseSettings;
   const employees = employeeMode ? staffEmployees : firebaseEmployees;
   const attendance = employeeMode ? staffAttendance : firebaseAttendance;
+
+  // Timeout hook to prevent indefinite loading screens when offline or network drops
+  useEffect(() => {
+    if (isReady) {
+      setSyncTimeoutReached(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setSyncTimeoutReached(true);
+    }, 4500); // 4.5 seconds timeout trigger
+    return () => clearTimeout(timer);
+  }, [isReady]);
 
   const setAttendance = (action: React.SetStateAction<AttendanceRecord[]>) => {
     if (employeeMode && staffShopId) {
@@ -1254,7 +1267,11 @@ export default function App() {
                   setOwnerAuthLoading(true);
                   try {
                     if (ownerIsRegistering) {
-                      await signUpWithEmail(ownerEmail.trim(), ownerPassword);
+                      await signUpWithEmail(ownerEmail.trim(), ownerPassword, false);
+                      setOwnerEmail("");
+                      setOwnerPassword("");
+                      setOwnerIsRegistering(false);
+                      setOwnerSuccessMessage("สมัครสมาชิกสำเร็จเรียบร้อยแล้ว! 🎉 กรุณากรอกชื่อผู้ใช้และรหัสผ่านเพื่อเข้าสู่ระบบ");
                     } else {
                       await signInWithEmail(ownerEmail.trim(), ownerPassword);
                     }
@@ -1436,15 +1453,23 @@ export default function App() {
                 รหัสเชื่อมต่อที่ใช้: <span className="font-bold text-slate-800">{staffShopId}</span>
               </p>
               
-              {staffShopError && (
-                <div className="bg-red-50 border border-red-150 rounded-2xl p-4 text-xs text-red-600 mb-5 text-left flex items-start gap-2.5">
+              {staffShopError ? (
+                <div className="bg-red-50 border border-red-150 rounded-2xl p-4 text-xs text-red-600 mb-5 text-left flex items-start gap-2.5 animate-fadeIn">
                   <AlertCircle className="w-5 h-5 shrink-0 text-red-500 mt-0.5" />
                   <div>
                     <span className="font-bold block mb-0.5">เชื่อมต่อล้มเหลว</span>
                     <span>{staffShopError}</span>
                   </div>
                 </div>
-              )}
+              ) : syncTimeoutReached ? (
+                <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-700 mb-5 text-left flex items-start gap-2.5 animate-fadeIn">
+                  <AlertCircle className="w-5 h-5 shrink-0 text-amber-500 mt-0.5" />
+                  <div>
+                    <span className="font-bold block mb-0.5">ใช้เวลาเชื่อมต่อนานผิดปกติ</span>
+                    <span>ไม่สามารถติดต่อฐานข้อมูลได้ทันที กรุณาตรวจสอบการเชื่อมต่ออินเทอร์เน็ต หรือลองเปลี่ยนรหัสเชื่อมต่ออื่น</span>
+                  </div>
+                </div>
+              ) : null}
 
               <div className="flex flex-col gap-2">
                 <button
@@ -1460,7 +1485,7 @@ export default function App() {
                     setStaffShopError(null);
                     setLoginRole("employee"); // Send back to employee entry screen
                   }}
-                  className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs transition cursor-pointer flex items-center justify-center gap-1.5"
+                  className="w-full py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs transition cursor-pointer flex items-center justify-center gap-1.5 shadow-sm"
                 >
                   ✏️ แก้ไขรหัสเชื่อมต่อ / ย้อนกลับ
                 </button>
@@ -1469,9 +1494,36 @@ export default function App() {
           )}
 
           {!employeeMode && (
-            <p className="text-xs text-slate-400 mt-2">
-              กำลังดาวน์โหลดข้อมูลร้านค้าและเวลาเข้างานเพื่อความแม่นยำ กรุณารอสักครู่...
-            </p>
+            <div className="w-full mt-2">
+              {syncTimeoutReached ? (
+                <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-700 mb-4 text-left flex items-start gap-2.5 animate-fadeIn">
+                  <AlertCircle className="w-5 h-5 shrink-0 text-amber-500 mt-0.5" />
+                  <div>
+                    <span className="font-bold block mb-0.5">เชื่อมต่อนานผิดปกติ</span>
+                    <span>ระบบไม่สามารถเชื่อมต่อฐานข้อมูลได้ กรุณาตรวจสอบอินเทอร์เน็ตของท่าน หรือสลับบัญชีผู้ใช้</span>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-400 mt-2 mb-4">
+                  กำลังดาวน์โหลดข้อมูลร้านค้าและเวลาเข้างานเพื่อความแม่นยำ กรุณารอสักครู่...
+                </p>
+              )}
+
+              <div className="flex flex-col gap-2 w-full">
+                <button
+                  type="button"
+                  onClick={() => {
+                    signOut();
+                    setOwnerEmail("");
+                    setOwnerPassword("");
+                    setLoginRole("select");
+                  }}
+                  className="w-full py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs transition cursor-pointer flex items-center justify-center gap-1.5 border border-slate-200 shadow-sm"
+                >
+                  🚪 ออกจากระบบ / กลับหน้าแรก
+                </button>
+              </div>
+            </div>
           )}
         </div>
       </div>
@@ -1644,7 +1696,11 @@ export default function App() {
               </div>
 
               <button 
-                onClick={() => signOut()}
+                onClick={() => {
+                  signOut();
+                  setOwnerEmail("");
+                  setOwnerPassword("");
+                }}
                 className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-slate-700 text-slate-400 hover:text-white hover:bg-slate-800 transition text-sm font-medium cursor-pointer"
               >
                 ออกจากระบบ
