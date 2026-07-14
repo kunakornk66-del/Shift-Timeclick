@@ -1199,6 +1199,8 @@ export default function App() {
                     setOwnerIsRegistering(false);
                     setOwnerLocalError(null);
                     setOwnerSuccessMessage(null);
+                    setOwnerEmail("");
+                    setOwnerPassword("");
                   }}
                   className={`py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer ${
                     !ownerIsRegistering
@@ -1214,6 +1216,8 @@ export default function App() {
                     setOwnerIsRegistering(true);
                     setOwnerLocalError(null);
                     setOwnerSuccessMessage(null);
+                    setOwnerEmail("");
+                    setOwnerPassword("");
                   }}
                   className={`py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer ${
                     ownerIsRegistering
@@ -1293,6 +1297,7 @@ export default function App() {
                     value={ownerEmail}
                     onChange={(e) => setOwnerEmail(e.target.value)}
                     required
+                    autoComplete="off"
                     className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-xs focus:outline-none focus:border-indigo-600 bg-slate-50 focus:bg-white"
                   />
                   {ownerIsRegistering && (
@@ -1313,6 +1318,7 @@ export default function App() {
                     onChange={(e) => setOwnerPassword(e.target.value)}
                     required
                     minLength={6}
+                    autoComplete="new-password"
                     className="w-full border border-slate-200 rounded-xl px-3 py-2.5 text-xs focus:outline-none focus:border-indigo-600 bg-slate-50 focus:bg-white"
                   />
                 </div>
@@ -1373,6 +1379,8 @@ export default function App() {
                 onClick={() => {
                   setLoginRole("select");
                   setOwnerLocalError(null);
+                  setOwnerEmail("");
+                  setOwnerPassword("");
                 }}
                 className="w-full border border-slate-200 hover:bg-slate-50 text-slate-500 font-semibold py-2 px-4 rounded-xl text-xs transition cursor-pointer text-center"
               >
